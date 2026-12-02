@@ -76,8 +76,10 @@ data PushManagerEnv = PushManagerEnv
     pmLastEventTimestamp :: TVar UTCTime,
     -- | Minimum interval between progress events (monotonic time, in nanoseconds).
     pmProgressEmitIntervalNs :: Word64,
-    -- | The number of pending (uncompleted) jobs.
+    -- | Accepted jobs that still need a terminal outcome.
     pmPendingJobCount :: TVar Int,
+    -- | Failed jobs since startup, including jobs whose records were removed.
+    pmFailedJobCount :: TVar Int,
     -- | Serializes job transitions with their externally visible events and
     -- store path index updates.
     pmJobLock :: MVar (),

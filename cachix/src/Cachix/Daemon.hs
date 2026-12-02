@@ -347,9 +347,9 @@ shutdownGracefully = do
 
   -- 2. Compute the exit result now so clients see the real exit code, even if worker cleanup below blocks on a stuck upload.
   failedJobs <-
-    PushManager.runPushManager daemonPushManager PushManager.getFailedPushJobs
+    PushManager.runPushManager daemonPushManager PushManager.failedJobCount
   let pushResult =
-        if null failedJobs
+        if failedJobs == 0
           then Right ()
           else Left DaemonPushFailure
 

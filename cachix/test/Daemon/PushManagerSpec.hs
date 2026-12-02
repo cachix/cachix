@@ -9,6 +9,8 @@ import Cachix.Daemon.Protocol qualified as Protocol
 import Cachix.Daemon.Push qualified as Daemon.Push
 import Cachix.Daemon.PushManager
 import Cachix.Daemon.PushManager.PushJob qualified as PushJob
+import Cachix.Daemon.ShutdownLatch qualified as ShutdownLatch
+import Cachix.Daemon.TaskQueue qualified as TaskQueue
 import Cachix.Daemon.Types.PushEvent (PushEvent (..), PushEventMessage (..))
 import Cachix.Daemon.Types.PushManager
 import Cachix.Types.BinaryCache qualified as BinaryCache
@@ -19,7 +21,7 @@ import Control.Concurrent.STM.TVar
 import Control.Monad (fail)
 import Control.Retry (defaultRetryStatus)
 import Data.Set qualified as Set
-import Data.Time (diffUTCTime, getCurrentTime)
+import Data.Time (getCurrentTime)
 import Hercules.CNix qualified as CNix
 import Protolude
 import Servant.Auth.Client (Token (Token))
@@ -386,32 +388,46 @@ spec = do
           runPushManager pm pendingJobCount `shouldReturn` 0
 
     describe "graceful shutdown" $ do
+      let queueResolvedPath path = do
+            let request = Protocol.PushRequest {Protocol.storePaths = [path], Protocol.subscribeToUpdates = False}
+                paths = Set.singleton path
+            Just pushId <- addPushJobFromRequest request
+            resolvePushJob pushId (PushJob.ResolvedClosure paths paths)
+            pure pushId
+
       it "shuts down with no jobs" $
+        withPushManager $
+          \pm -> drainPushManager timeoutOptions pm `shouldReturn` True
+
+      it "waits for the outcomes of every accepted job" $
         withPushManager $ \pm -> do
-          _ <- drainPushManager timeoutOptions pm
-          closePushManager pm
+          let drainOptions = TimeoutOptions {toTimeout = 2.0, toPollingInterval = 0.05}
+          void $ runPushManager pm $ queueResolvedPath "foo"
+          void $ runPushManager pm $ queueResolvedPath "bar"
+          Async.withAsync (drainPushManager drainOptions pm) $ \drainThread -> do
+            Timeout.timeout 1_000_000 (ShutdownLatch.waitForShutdown (pmShutdownLatch pm)) `shouldReturn` Just (Right ())
+            let request = Protocol.PushRequest {Protocol.storePaths = ["late"], Protocol.subscribeToUpdates = False}
+            runPushManager pm (addPushJobFromRequest request) `shouldReturn` Nothing
+            runPushManager pm $ pushStorePathDone "foo"
+            Timeout.timeout 100_000 (Async.wait drainThread) `shouldReturn` Nothing
+            runPushManager pm $ pushStorePathFailed "bar" "upload failed"
+            Timeout.timeout 1_000_000 (Async.wait drainThread) `shouldReturn` Just True
+          runPushManager pm failedJobCount `shouldReturn` 1
 
-      it "shuts down after jobs complete" $ withPushManager $ \pm -> do
-        let paths = ["foo"]
-        let longTimeoutOptions = TimeoutOptions {toTimeout = 1.0, toPollingInterval = 0.1}
+      it "retains failures from before shutdown after their job records are removed" $
+        withPushManager $ \pm -> do
+          pushId <- runPushManager pm $ queueResolvedPath "foo"
+          runPushManager pm $ pushStorePathFailed "foo" "upload failed"
+          runPushManager pm (lookupPushJob pushId) `shouldReturn` Nothing
+          drainPushManager timeoutOptions pm `shouldReturn` True
+          runPushManager pm failedJobCount `shouldReturn` 1
 
-        Just _ <- runPushManager pm $ do
-          let request = Protocol.PushRequest {Protocol.storePaths = paths, Protocol.subscribeToUpdates = False}
-          pushId <- addPushJobFromRequest request
-          let pathSet = Set.fromList paths
-              closure = PushJob.ResolvedClosure pathSet pathSet
-          for_ pushId $ \pid -> resolvePushJob pid closure
-          return pushId
-
-        startTime <- getCurrentTime
-        Async.concurrently_ (drainPushManager longTimeoutOptions pm) $
-          runPushManager pm $
-            for_ paths pushStorePathDone
-        endTime <- getCurrentTime
-
-        let elapsed = diffUTCTime endTime startTime
-        elapsed `shouldSatisfy` (< 0.5)
-        closePushManager pm
+      it "does not wait for a job rejected by the task queue" $
+        withPushManager $ \pm -> do
+          atomically $ TaskQueue.closeTaskQueue (pmTaskQueue pm)
+          let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = False}
+          runPushManager pm (addPushJobFromRequest request) `shouldReturn` Nothing
+          drainPushManager timeoutOptions pm `shouldReturn` True
 
       it "shuts down on job stall" $
         withPushManager $ \pm -> do
@@ -419,8 +435,7 @@ spec = do
             let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = False}
             addPushJobFromRequest request
 
-          _ <- drainPushManager timeoutOptions pm
-          closePushManager pm
+          drainPushManager timeoutOptions pm `shouldReturn` False
 
   describe "STM" $
     describe "timeout" $ do

@@ -16,6 +16,7 @@ module Cachix.Daemon.PushManager
     withPushJob,
     resolvePushJob,
     pendingJobCount,
+    failedJobCount,
 
     -- * Query
     filterPushJobs,
@@ -94,6 +95,7 @@ newPushManagerEnv :: (MonadIO m) => PushOptions -> NarinfoQuery.NarinfoQueryOpti
 newPushManagerEnv pushOptions batchOptions pmPushParams onPushEvent pmLogger = liftIO $ do
   pmPushJobs <- newTVarIO mempty
   pmPendingJobCount <- newTVarIO 0
+  pmFailedJobCount <- newTVarIO 0
   pmStorePathIndex <- newTVarIO mempty
   pmJobLock <- MVar.newMVar ()
   pmTaskQueue <- atomically newTaskQueue
@@ -113,9 +115,10 @@ newPushManagerEnv pushOptions batchOptions pmPushParams onPushEvent pmLogger = l
 runPushManager :: (MonadIO m) => PushManagerEnv -> PushManager a -> m a
 runPushManager env f = liftIO $ unPushManager f `runReaderT` env
 
--- | Set the shutdown latch (rejecting new jobs), then wait for all in-flight jobs to complete with an idle timeout.
+-- | Close admission and wait for every accepted job to record a terminal outcome.
 --
--- Returns True if all jobs completed, False if no progress was observed within the timeout window.
+-- Returns True once all outcomes are recorded, or False if the idle timeout
+-- expires first.
 drainPushManager :: TimeoutOptions -> PushManagerEnv -> IO Bool
 drainPushManager timeoutOptions PushManagerEnv {..} = do
   ShutdownLatch.initiateShutdown () pmShutdownLatch
@@ -123,7 +126,7 @@ drainPushManager timeoutOptions PushManagerEnv {..} = do
   updateTimestampTVar pmLastEventTimestamp
   atomicallyWithTimeout timeoutOptions pmLastEventTimestamp $ do
     pendingJobs <- readTVar pmPendingJobCount
-    check (pendingJobs <= 0)
+    check (pendingJobs == 0)
 
 -- | Close the task queue so workers see it as closed and exit.
 closePushManager :: PushManagerEnv -> IO ()
@@ -161,20 +164,22 @@ addPushJob pushJob = do
 
   let queueJob = do
         shuttingDown <- ShutdownLatch.isShuttingDownSTM pmShutdownLatch
-        if shuttingDown
+        alreadyQueued <- HashMap.member pushId <$> readTVar pmPushJobs
+        if shuttingDown || alreadyQueued || PushJob.status pushJob /= Queued
           then return False
           else do
-            modifyTVar' pmPushJobs $ HashMap.insert pushId pushJob
-            incrementTVar pmPendingJobCount
             res <- tryWriteTask pmTaskQueue $ QueryMissingPaths pushId
             case res of
-              Just True -> return True
+              Just True -> do
+                modifyTVar' pmPushJobs $ HashMap.insert pushId pushJob
+                modifyTVar' pmPendingJobCount (+ 1)
+                return True
               _ -> return False
 
   didQueue <- liftIO $ atomically queueJob
 
   unless didQueue $
-    Katip.logLocM Katip.WarningS "Failed to queue push job. Queue likely full."
+    Katip.logLocM Katip.WarningS "Failed to queue push job."
 
   return didQueue
 
@@ -186,13 +191,12 @@ addPushJobFromRequest pushRequest = do
 
 removePushJob :: Protocol.PushRequestId -> PushManager ()
 removePushJob pushId = do
-  PushManagerEnv {..} <- ask
-  liftIO $ atomically $ do
-    mpushJob <- HashMap.lookup pushId <$> readTVar pmPushJobs
-    for_ mpushJob $ \pushJob -> do
-      -- Decrement the job count if this job had not been processed yet
-      unless (PushJob.isProcessed pushJob) (decrementTVar pmPendingJobCount)
-      modifyTVar' pmPushJobs (HashMap.delete pushId)
+  pmPushJobs <- asks pmPushJobs
+  liftIO $ atomically $ modifyTVar' pmPushJobs (HashMap.update removeProcessed pushId)
+  where
+    removeProcessed job
+      | PushJob.isProcessed job = Nothing
+      | otherwise = Just job
 
 lookupPushJob :: Protocol.PushRequestId -> PushManager (Maybe PushJob)
 lookupPushJob pushId = do
@@ -204,6 +208,7 @@ filterPushJobs f = do
   pushJobs <- asks pmPushJobs
   liftIO $ filter f . HashMap.elems <$> readTVarIO pushJobs
 
+-- | Failed jobs whose records are still in the manager.
 getFailedPushJobs :: PushManager [PushJob]
 getFailedPushJobs = filterPushJobs PushJob.isFailed
 
@@ -222,24 +227,24 @@ withPushJob pushId f =
 -- Returns the jobs that were updated; use 'PushJob.isProcessed' to pick out
 -- the ones that finished in this call.
 --
--- Mark, completion check, index cleanup, and pending-counter decrement happen
--- in one STM transaction so concurrent workers cannot race past the
--- empty-queue check.
+-- Record outcomes and update the counts in one transaction so drain observes
+-- failures as soon as the last accepted job leaves the pending count.
 applyPushJobUpdates ::
   (Foldable t) =>
   t Protocol.PushRequestId ->
   (UTCTime -> PushJob -> PushJob) ->
   PushManager [PushJob]
 applyPushJobUpdates pushIds update = do
-  PushManagerEnv {pmPushJobs, pmPendingJobCount, pmStorePathIndex} <- ask
+  PushManagerEnv {pmPushJobs, pmPendingJobCount, pmFailedJobCount, pmStorePathIndex} <- ask
   ts <- liftIO getCurrentTime
   liftIO $ atomically $ do
     jobs <- readTVar pmPushJobs
     let (jobs', updated) = foldl' (step ts) (jobs, []) pushIds
         finished = filter PushJob.isProcessed updated
     writeTVar pmPushJobs jobs'
-    modifyTVar' pmPendingJobCount (subtract (length finished))
     unless (null finished) $ do
+      modifyTVar' pmPendingJobCount (subtract (length finished))
+      modifyTVar' pmFailedJobCount (+ length (filter PushJob.isFailed finished))
       let finishedIds = Set.fromList (map PushJob.pushId finished)
       modifyTVar' pmStorePathIndex $ HashMap.map (Seq.filter (`Set.notMember` finishedIds))
     pure updated
@@ -275,9 +280,7 @@ failPendingJobs reason = do
 -- each path that will no longer be pushed, followed by 'PushFinished' so that
 -- subscribers stop waiting. The jobs are dropped from the store path index at
 -- the same time, so uploads that are still in flight do not emit any further
--- events for them. Failed jobs stay in 'pmPushJobs' so a later
--- 'getFailedPushJobs' call sees them and the daemon exits with the right
--- code; the natural path removes jobs via 'pushFinished'.
+-- events for them. Their outcomes count toward the daemon exit status.
 failPushJobs :: (Foldable t) => t Protocol.PushRequestId -> Text -> PushManager [PushJob]
 failPushJobs pushIds reason = withJobLock $ do
   failedJobs <- applyPushJobUpdates pushIds PushJob.fail
@@ -302,6 +305,9 @@ pendingJobCount :: PushManager Int
 pendingJobCount = do
   pmPendingJobCount <- asks pmPendingJobCount
   liftIO $ readTVarIO pmPendingJobCount
+
+failedJobCount :: PushManager Int
+failedJobCount = asks pmFailedJobCount >>= liftIO . readTVarIO
 
 -- Manage store paths
 
@@ -662,12 +668,6 @@ updateTimestampTVar :: (MonadIO m) => TVar UTCTime -> m ()
 updateTimestampTVar tvar = liftIO $ do
   now <- getCurrentTime
   atomically $ writeTVar tvar now
-
-incrementTVar :: TVar Int -> STM ()
-incrementTVar tvar = modifyTVar' tvar (+ 1)
-
-decrementTVar :: TVar Int -> STM ()
-decrementTVar tvar = modifyTVar' tvar (subtract 1)
 
 -- | Run a transaction with a timeout.
 -- Returns True if the transaction completed, False if timed out.

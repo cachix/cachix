@@ -1,3 +1,6 @@
+{-# LANGUAGE QuasiQuotes #-}
+{-# LANGUAGE TemplateHaskell #-}
+
 module Cachix.Client.CNix
   ( -- * Store path validation
     StorePathError (..),
@@ -14,6 +17,9 @@ module Cachix.Client.CNix
     filterInvalidStorePaths,
     followLinksToStorePath,
 
+    -- * Path info
+    validPathInfoCA,
+
     -- * Error handling
     NixError (..),
     catchNixError,
@@ -21,11 +27,29 @@ module Cachix.Client.CNix
   )
 where
 
+import Data.ByteString.Unsafe (unsafePackMallocCString)
+import Foreign.ForeignPtr (ForeignPtr)
+import Foreign.Ptr (nullPtr)
 import Hercules.CNix.Store (Store, StorePath)
 import Hercules.CNix.Store qualified as Store
+import Hercules.CNix.Store.Context (Ref, ValidPathInfo, context)
+import Language.C.Inline.Cpp qualified as C
 import Language.C.Inline.Cpp.Exception
 import Protolude
 import System.Console.Pretty (Color (..), Style (..), color, style)
+
+C.context context
+
+C.include "<nix/store/path-info.hh>"
+
+C.include "<nix/store/content-address.hh>"
+
+-- A copy of the refValidPathInfo typedef from hercules-ci-cnix/store.hxx.
+-- The copy avoids the include of store.hxx, which fails outside the
+-- hercules-ci-cnix-store build: only that build defines NIX_IS_AT_LEAST.
+C.verbatim "typedef nix::ref<const nix::ValidPathInfo> refValidPathInfo;"
+
+C.include "<hercules-ci-cnix/string.hxx>"
 
 -- | Error when resolving a store path
 data StorePathError
@@ -135,6 +159,20 @@ followLinksToStorePath store storePath =
     `catchNixError` \e -> do
       logNixError storePath e
       return Nothing
+
+-- | The content address of a store path, in the format of the narinfo @CA@ field.
+-- 'Nothing' for an input-addressed path.
+validPathInfoCA :: ForeignPtr (Ref ValidPathInfo) -> IO (Maybe Text)
+validPathInfoCA vpi = do
+  cstr <-
+    [throwBlock| const char * {
+      const auto & ca = (*$fptr-ptr:(refValidPathInfo* vpi))->ca;
+      if (!ca) return nullptr;
+      return hercules_ci_cnix::stringdup(ca->render());
+    }|]
+  if cstr == nullPtr
+    then pure Nothing
+    else Just . decodeUtf8With lenientDecode <$> unsafePackMallocCString cstr
 
 data NixError = NixError
   { typ :: Maybe Text,

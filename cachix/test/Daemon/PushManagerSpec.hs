@@ -36,12 +36,12 @@ spec :: Spec
 spec = do
   describe "push job" $ do
     it "starts in the queued state" $ do
-      let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = False}
+      let request = requestFor ["foo", "bar"]
       pushJob <- PushJob.new request
       PushJob.status pushJob `shouldBe` Queued
 
     it "can be resolved" $ do
-      let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = False}
+      let request = requestFor ["foo", "bar"]
           pathSet = Set.fromList ["foo", "bar"]
           closure = PushJob.ResolvedClosure pathSet pathSet
       initPushJob <- PushJob.new request
@@ -53,7 +53,7 @@ spec = do
 
     it "marks paths as pushed" $
       do
-        let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = False}
+        let request = requestFor ["foo", "bar"]
             pathSet = Set.fromList ["foo", "bar"]
             closure = PushJob.ResolvedClosure pathSet pathSet
         timestamp <- getCurrentTime
@@ -75,7 +75,7 @@ spec = do
 
     it "marks paths as failed" $
       do
-        let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = False}
+        let request = requestFor ["foo", "bar"]
             pathSet = Set.fromList ["foo", "bar"]
             closure = PushJob.ResolvedClosure pathSet pathSet
 
@@ -96,7 +96,7 @@ spec = do
 
     it "unmark paths as failed after successful retry" $
       do
-        let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = False}
+        let request = requestFor ["foo", "bar"]
             pathSet = Set.fromList ["foo", "bar"]
             closure = PushJob.ResolvedClosure pathSet pathSet
 
@@ -117,7 +117,7 @@ spec = do
 
   describe "push manager" $ do
     it "queues push jobs " $ inPushManager $ do
-      let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = False}
+      let request = requestFor ["foo", "bar"]
       Just pushId <- addPushJobFromRequest request
       Just pushJob <- lookupPushJob pushId
       liftIO $ do
@@ -127,7 +127,7 @@ spec = do
     it "manages the lifecycle of a push job" $ inPushManager $ do
       let paths = ["bar", "foo"]
 
-      let pushRequest = Protocol.PushRequest {Protocol.storePaths = paths, Protocol.subscribeToUpdates = False}
+      let pushRequest = requestFor paths
       Just pushId <- addPushJobFromRequest pushRequest
 
       let pathSet = Set.fromList paths
@@ -157,7 +157,7 @@ spec = do
         events <- newTVarIO []
         withPushManagerOnEvent (recordEvents events) $ \pm -> do
           runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo"]
             Just pushId <- addPushJobFromRequest request
             handleTask $ HandleMissingPathsResponse pushId (Left "Failed to query missing paths")
             withPushJob pushId $ \pushJob ->
@@ -175,7 +175,7 @@ spec = do
         events <- newTVarIO []
         withPushManagerOnEvent (recordEvents events) $ \pm -> do
           runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo", "bar"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo", "bar"]
             Just pushId <- addPushJobFromRequest request
             failPushJob pushId "closure resolution failed"
 
@@ -193,7 +193,7 @@ spec = do
         events <- newTVarIO []
         withPushManagerOnEvent (recordEvents events) $ \pm -> do
           runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo"]
             Just pushId <- addPushJobFromRequest request
             failPushJob pushId "closure resolution failed"
 
@@ -209,7 +209,7 @@ spec = do
           runPushManager pm $ do
             let paths = ["bar", "foo"]
                 pathSet = Set.fromList paths
-            let request = Protocol.PushRequest {Protocol.storePaths = paths, Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor paths
             Just pushId <- addPushJobFromRequest request
             resolvePushJob pushId (PushJob.ResolvedClosure pathSet pathSet)
             pushStorePathDone "bar"
@@ -229,7 +229,7 @@ spec = do
           runPushManager pm $ do
             let paths = ["bar", "foo"]
                 pathSet = Set.fromList paths
-            let request = Protocol.PushRequest {Protocol.storePaths = paths, Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor paths
             Just pushId <- addPushJobFromRequest request
             resolvePushJob pushId (PushJob.ResolvedClosure pathSet pathSet)
             failPushJob pushId "daemon stopped"
@@ -251,7 +251,7 @@ spec = do
         events <- newTVarIO []
         withPushManagerOnEvent (recordEvents events) $ \pm -> do
           pushId <- runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo"]
             Just pushId <- addPushJobFromRequest request
             failPushJob pushId "daemon stopped"
             pure pushId
@@ -284,7 +284,7 @@ spec = do
 
         withPushManagerOnEvent onEvent $ \pm -> do
           pushId <- runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo"]
             Just pushId <- addPushJobFromRequest request
             pure pushId
 
@@ -325,7 +325,7 @@ spec = do
 
         withPushManagerOnEvent onEvent $ \pm -> do
           pushId <- runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo"]
                 pathSet = Set.singleton "foo"
             Just pushId <- addPushJobFromRequest request
             resolvePushJob pushId (PushJob.ResolvedClosure pathSet pathSet)
@@ -358,7 +358,7 @@ spec = do
         events <- newTVarIO []
         withPushManagerOnEvent (recordEvents events) $ \pm -> do
           (failedId, completedId) <- runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = True}
+            let request = subscribedRequestFor ["foo"]
                 pathSet = Set.singleton "foo"
                 closure = PushJob.ResolvedClosure pathSet pathSet
             Just failedId <- addPushJobFromRequest request
@@ -388,54 +388,35 @@ spec = do
           runPushManager pm pendingJobCount `shouldReturn` 0
 
     describe "graceful shutdown" $ do
-      let queueResolvedPath path = do
-            let request = Protocol.PushRequest {Protocol.storePaths = [path], Protocol.subscribeToUpdates = False}
-                paths = Set.singleton path
-            Just pushId <- addPushJobFromRequest request
-            resolvePushJob pushId (PushJob.ResolvedClosure paths paths)
-            pure pushId
-
       it "shuts down with no jobs" $
-        withPushManager $
-          \pm -> drainPushManager timeoutOptions pm `shouldReturn` True
+        inPushManager drain `shouldReturn` True
 
-      it "waits for the outcomes of every accepted job" $
-        withPushManager $ \pm -> do
-          let drainOptions = TimeoutOptions {toTimeout = 2.0, toPollingInterval = 0.05}
-          void $ runPushManager pm $ queueResolvedPath "foo"
-          void $ runPushManager pm $ queueResolvedPath "bar"
-          Async.withAsync (drainPushManager drainOptions pm) $ \drainThread -> do
-            Timeout.timeout 1_000_000 (ShutdownLatch.waitForShutdown (pmShutdownLatch pm)) `shouldReturn` Just (Right ())
-            let request = Protocol.PushRequest {Protocol.storePaths = ["late"], Protocol.subscribeToUpdates = False}
-            runPushManager pm (addPushJobFromRequest request) `shouldReturn` Nothing
-            runPushManager pm $ pushStorePathDone "foo"
-            Timeout.timeout 100_000 (Async.wait drainThread) `shouldReturn` Nothing
-            runPushManager pm $ pushStorePathFailed "bar" "upload failed"
-            Timeout.timeout 1_000_000 (Async.wait drainThread) `shouldReturn` Just True
-          runPushManager pm failedJobCount `shouldReturn` 1
+      it "waits for the outcomes of every accepted job" $ inPushManager $ do
+        mapM_ queueResolvedPath ["foo", "bar"]
+        initiateShutdown
+        addPushJobFromRequest (requestFor ["late"]) `shouldReturnM` Nothing
+        pushStorePathDone "foo"
+        pendingJobCount `shouldReturnM` 1
+        pushStorePathFailed "bar" "upload failed"
+        pendingJobCount `shouldReturnM` 0
+        drain `shouldReturnM` True
+        failedJobCount `shouldReturnM` 1
 
-      it "retains failures from before shutdown after their job records are removed" $
-        withPushManager $ \pm -> do
-          pushId <- runPushManager pm $ queueResolvedPath "foo"
-          runPushManager pm $ pushStorePathFailed "foo" "upload failed"
-          runPushManager pm (lookupPushJob pushId) `shouldReturn` Nothing
-          drainPushManager timeoutOptions pm `shouldReturn` True
-          runPushManager pm failedJobCount `shouldReturn` 1
+      it "retains failures after their job records are removed" $ inPushManager $ do
+        pushId <- queueResolvedPath "foo"
+        pushStorePathFailed "foo" "upload failed"
+        lookupPushJob pushId `shouldReturnM` Nothing
+        drain `shouldReturnM` True
+        failedJobCount `shouldReturnM` 1
 
-      it "does not wait for a job rejected by the task queue" $
-        withPushManager $ \pm -> do
-          atomically $ TaskQueue.closeTaskQueue (pmTaskQueue pm)
-          let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = False}
-          runPushManager pm (addPushJobFromRequest request) `shouldReturn` Nothing
-          drainPushManager timeoutOptions pm `shouldReturn` True
+      it "does not wait for a job rejected by the task queue" $ inPushManager $ do
+        closeTaskQueue
+        addPushJobFromRequest (requestFor ["foo"]) `shouldReturnM` Nothing
+        drain `shouldReturnM` True
 
-      it "shuts down on job stall" $
-        withPushManager $ \pm -> do
-          _ <- runPushManager pm $ do
-            let request = Protocol.PushRequest {Protocol.storePaths = ["foo"], Protocol.subscribeToUpdates = False}
-            addPushJobFromRequest request
-
-          drainPushManager timeoutOptions pm `shouldReturn` False
+      it "shuts down on job stall" $ inPushManager $ do
+        _ <- addPushJobFromRequest (requestFor ["foo"])
+        drain `shouldReturnM` False
 
   describe "STM" $
     describe "timeout" $ do
@@ -478,6 +459,43 @@ messagesFor pushId = map eventMessage . filter ((== pushId) . eventPushId)
 
 inPushManager :: PushManager a -> IO a
 inPushManager f = withPushManager (`runPushManager` f)
+
+requestFor :: [FilePath] -> Protocol.PushRequest
+requestFor paths =
+  Protocol.PushRequest {Protocol.storePaths = paths, Protocol.subscribeToUpdates = False}
+
+subscribedRequestFor :: [FilePath] -> Protocol.PushRequest
+subscribedRequestFor paths = (requestFor paths) {Protocol.subscribeToUpdates = True}
+
+queueResolvedPath :: FilePath -> PushManager Protocol.PushRequestId
+queueResolvedPath path = do
+  Just pushId <- addPushJobFromRequest (requestFor [path])
+  resolvePushJob pushId (PushJob.ResolvedClosure paths paths)
+  pure pushId
+  where
+    paths = Set.singleton path
+
+initiateShutdown :: PushManager ()
+initiateShutdown = do
+  latch <- asks pmShutdownLatch
+  ShutdownLatch.initiateShutdown () latch
+
+closeTaskQueue :: PushManager ()
+closeTaskQueue = do
+  queue <- asks pmTaskQueue
+  liftIO $ atomically $ TaskQueue.closeTaskQueue queue
+
+drain :: PushManager Bool
+drain = do
+  env <- ask
+  liftIO $ drainPushManager timeoutOptions env
+
+infix 1 `shouldReturnM`
+
+shouldReturnM :: (HasCallStack, MonadIO m, Eq a, Show a) => m a -> a -> m ()
+shouldReturnM action expected = do
+  actual <- action
+  liftIO $ actual `shouldBe` expected
 
 withTempStore :: (CNix.Store -> IO a) -> IO a
 withTempStore f =

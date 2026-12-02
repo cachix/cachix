@@ -115,10 +115,9 @@ newPushManagerEnv pushOptions batchOptions pmPushParams onPushEvent pmLogger = l
 runPushManager :: (MonadIO m) => PushManagerEnv -> PushManager a -> m a
 runPushManager env f = liftIO $ unPushManager f `runReaderT` env
 
--- | Close admission and wait for every accepted job to record a terminal outcome.
+-- | Set the shutdown latch (rejecting new jobs), then wait for all in-flight jobs to complete with an idle timeout.
 --
--- Returns True once all outcomes are recorded, or False if the idle timeout
--- expires first.
+-- Returns True if all jobs completed, False if no progress was observed within the timeout window.
 drainPushManager :: TimeoutOptions -> PushManagerEnv -> IO Bool
 drainPushManager timeoutOptions PushManagerEnv {..} = do
   ShutdownLatch.initiateShutdown () pmShutdownLatch
@@ -307,7 +306,9 @@ pendingJobCount = do
   liftIO $ readTVarIO pmPendingJobCount
 
 failedJobCount :: PushManager Int
-failedJobCount = asks pmFailedJobCount >>= liftIO . readTVarIO
+failedJobCount = do
+  pmFailedJobCount <- asks pmFailedJobCount
+  liftIO $ readTVarIO pmFailedJobCount
 
 -- Manage store paths
 

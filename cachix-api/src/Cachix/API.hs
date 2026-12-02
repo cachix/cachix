@@ -9,6 +9,7 @@ module Cachix.API
 where
 
 import qualified Cachix.Types.BinaryCache as BinaryCache
+import qualified Cachix.Types.BuildTrace as BuildTrace
 import qualified Cachix.Types.ByteStringStreaming as ByteStringStreaming
 import Cachix.Types.ContentTypes
 import qualified Cachix.Types.MultipartUpload as Multipart
@@ -21,6 +22,7 @@ import qualified Cachix.Types.PinCreate as PinCreate
 import Cachix.Types.Servant (Get302, Head)
 import Cachix.Types.Session (Session)
 import qualified Cachix.Types.SigningKeyCreate as SigningKeyCreate
+import qualified Cachix.Types.StorePath as StorePath
 import Control.Monad.Trans.Resource
 import Data.Conduit (ConduitT)
 import Data.UUID (UUID)
@@ -170,6 +172,23 @@ data BinaryCacheAPI route = BinaryCacheAPI
           :> Capture "name" Text
           :> "key"
           :> ReqBody '[JSON] SigningKeyCreate.SigningKeyCreate
+          :> Post '[JSON] NoContent,
+    getBuildTrace ::
+      route
+        :- CachixAuth
+          :> "cache"
+          :> Capture "name" Text
+          :> "build-trace-v2"
+          :> Capture "drvPath" StorePath.DerivationBasename
+          :> Capture "outputFile" BuildTrace.BuildTraceFile
+          :> Get '[JSON] (Headers '[Header "Cache-Control" Text] BuildTrace.BuildTraceValue),
+    postBuildTraces ::
+      route
+        :- CachixAuth
+          :> "cache"
+          :> Capture "name" Text
+          :> "build-trace-v2"
+          :> ReqBody '[JSON] [BuildTrace.BuildTrace]
           :> Post '[JSON] NoContent,
     createPin ::
       route

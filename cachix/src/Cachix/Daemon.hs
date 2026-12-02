@@ -381,7 +381,7 @@ shutdownGracefully = do
       Katip.logFM Katip.DebugS "Waiting for push manager to drain remaining jobs..."
       let timeoutOptions =
             PushManager.TimeoutOptions
-              { PushManager.toTimeout = 60.0,
+              { PushManager.toTimeout = 5 * 60,
                 PushManager.toPollingInterval = 1.0
               }
       drained <- liftIO $ PushManager.drainPushManager timeoutOptions daemonPushManager

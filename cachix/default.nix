@@ -47,10 +47,11 @@ mkDerivation {
   testHaskellDepends = [
     aeson async base bytestring cachix-api containers dhall directory
     extra filepath hercules-ci-cnix-store here hspec http-client
-    http-client-tls http-types katip network process protolude retry
-    servant servant-auth-client servant-client servant-client-core stm
-    temporary time unix unliftio uuid versions
+    http-client-tls http-types inline-c-cpp katip network nix-narinfo
+    process protolude retry servant servant-auth-client servant-client
+    servant-client-core stm temporary time unix unliftio uuid versions
   ];
+  testPkgconfigDepends = [ nix ];
   testToolDepends = [ hspec-discover ];
   homepage = "https://github.com/cachix/cachix#readme";
   description = "Command-line client for Nix binary cache hosting https://cachix.org";

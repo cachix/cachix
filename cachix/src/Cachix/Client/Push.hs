@@ -46,7 +46,7 @@ where
 import Cachix.API qualified as API
 import Cachix.API.Error
 import Cachix.API.Signing (fingerprint, passthroughHashSink, passthroughHashSinkB16, passthroughSizeSink)
-import Cachix.Client.CNix (formatStorePathWarning, validateStorePath)
+import Cachix.Client.CNix (formatStorePathWarning, validPathInfoCA, validateStorePath)
 import Cachix.Client.Exception (CachixException (..))
 import Cachix.Client.Push.S3 qualified as Push.S3
 import Cachix.Client.Retry (retryAll, retryClientM, retryHttp)
@@ -294,7 +294,8 @@ data PathInfo = PathInfo
     piNarHash :: Text,
     piNarSize :: Integer,
     piDeriver :: Maybe Text,
-    piReferences :: Set FilePath
+    piReferences :: Set FilePath,
+    piCa :: Maybe Text
   }
   deriving stock (Eq, Show)
 
@@ -312,6 +313,7 @@ newPathInfoFromStorePath store storePath = liftIO $ do
   references <-
     Store.validPathInfoReferences store pathInfo
       >>= mapM Store.getStorePathBaseName
+  ca <- validPathInfoCA pathInfo
 
   return $
     PathInfo
@@ -319,7 +321,8 @@ newPathInfoFromStorePath store storePath = liftIO $ do
         piNarHash = decodeUtf8 narHash,
         piNarSize = narSize,
         piDeriver = fmap toS deriver,
-        piReferences = Set.fromList (fmap toS references)
+        piReferences = Set.fromList (fmap toS references),
+        piCa = ca
       }
 
 -- | Create a 'PathInfo' for a store path from an existing NarInfo.
@@ -331,7 +334,8 @@ newPathInfoFromNarInfo narInfo =
         piNarHash = NarInfo.narHash narInfo,
         piNarSize = NarInfo.narSize narInfo,
         piDeriver = NarInfo.deriver narInfo,
-        piReferences = NarInfo.references narInfo
+        piReferences = NarInfo.references narInfo,
+        piCa = NarInfo.ca narInfo
       }
 
 -- | A conduit that compresses and streams a NAR to a cache.
@@ -493,7 +497,7 @@ Got:      ${piNarHash pathInfo}
             Api.cReferences = references,
             Api.cDeriver = deriver,
             Api.cSig = sig,
-            Api.cCa = Nothing
+            Api.cCa = piCa pathInfo
           }
 
   escalate $ Api.isNarInfoCreateValid nic

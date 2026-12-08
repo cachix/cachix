@@ -511,7 +511,8 @@ newBinaryCache name =
       BinaryCache.publicSigningKeys = [],
       BinaryCache.githubUsername = "",
       BinaryCache.permission = Write,
-      BinaryCache.preferredCompressionMethod = BinaryCache.ZSTD
+      BinaryCache.preferredCompressionMethod = BinaryCache.ZSTD,
+      BinaryCache.capabilities = mempty
     }
 
 timeoutOptions :: TimeoutOptions

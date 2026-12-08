@@ -24,7 +24,8 @@ bc =
       permission = Admin,
       publicSigningKeys = ["pub"],
       githubUsername = "foobar",
-      preferredCompressionMethod = ZSTD
+      preferredCompressionMethod = ZSTD,
+      capabilities = mempty
     }
 
 -- | The !include directive cachix adds to the nix.conf to pull in its fragment.

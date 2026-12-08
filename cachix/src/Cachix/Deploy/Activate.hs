@@ -192,7 +192,8 @@ withCacheArgs host agentInfo agentToken m =
                   BinaryCache.isPublic = WSS.isPublic cache,
                   BinaryCache.githubUsername = "",
                   BinaryCache.permission = Read,
-                  BinaryCache.preferredCompressionMethod = BinaryCache.XZ
+                  BinaryCache.preferredCompressionMethod = BinaryCache.XZ,
+                  BinaryCache.capabilities = mempty
                 }
         _ <- NetRc.add (Token (toS agentToken)) [bc] filepath
         return $ cachesArgs cache <> ["--option", "netrc-file", filepath]

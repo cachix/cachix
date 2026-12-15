@@ -1,4 +1,4 @@
-module DeploySpec where
+module Cachix.Types.DeploySpec where
 
 import Cachix.Types.Deploy
 import Data.Aeson (eitherDecode, encode)
@@ -8,10 +8,9 @@ import Test.Hspec
 import qualified Prelude
 
 spec :: Spec
-spec =
-  describe "Deploy" $ do
-    it "parses a simple deploy" testSimple
-    it "parses rollbackScript" testRollback
+spec = do
+  it "parses a simple deploy" testSimple
+  it "parses rollbackScript" testRollback
 
 test :: BSL.ByteString -> Expectation
 test input = (encode <$> (eitherDecode input :: Either Prelude.String Deploy)) `shouldBe` Right input

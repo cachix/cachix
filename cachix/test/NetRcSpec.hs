@@ -18,7 +18,8 @@ bc1 =
       isPublic = False,
       githubUsername = "foobar",
       permission = Read,
-      preferredCompressionMethod = ZSTD
+      preferredCompressionMethod = ZSTD,
+      capabilities = mempty
     }
 
 bc2 :: BinaryCache
@@ -30,7 +31,8 @@ bc2 =
       isPublic = False,
       githubUsername = "foobar2",
       permission = Read,
-      preferredCompressionMethod = ZSTD
+      preferredCompressionMethod = ZSTD,
+      capabilities = mempty
     }
 
 -- TODO: poor man's golden tests, use https://github.com/stackbuilders/hspec-golden

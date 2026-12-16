@@ -60,6 +60,8 @@
         let
           hlib = pkgs.haskell.lib;
           cachix-api = haskellPackages.callPackage ./cachix-api { };
+          secretspec-ipc = haskellPackages.callPackage ./secretspec-ipc { };
+
           cachix =
             hlib.overrideCabal
               (haskellPackages.callPackage ./cachix {
@@ -92,7 +94,7 @@
               );
         in
         {
-          inherit cachix cachix-api;
+          inherit cachix cachix-api secretspec-ipc;
         };
     in
     {
@@ -104,6 +106,7 @@
           inherit (customHaskellPackages { inherit pkgs; })
             cachix
             cachix-api
+            secretspec-ipc
             ;
           release = {
             cachix = hlib.sdistTarball cachix;
@@ -111,6 +114,7 @@
           };
         in
         {
+          inherit secretspec-ipc;
           cachix = hlib.justStaticExecutables cachix;
           release = pkgs.symlinkJoin {
             name = "release";

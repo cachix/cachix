@@ -65,7 +65,7 @@
           cachix =
             hlib.overrideCabal
               (haskellPackages.callPackage ./cachix {
-                inherit cachix-api;
+                inherit cachix-api secretspec-ipc;
                 hnix-store-core = haskellPackages.hnix-store-core_0_8_0_0 or haskellPackages.hnix-store-core;
                 hnix-store-nar = haskellPackages.callPackage ./nix/hnix-store-nar.nix {
                   src = pkgs.fetchzip {

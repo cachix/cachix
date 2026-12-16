@@ -34,6 +34,15 @@ flag ram
   default:     True
   manual:      False
 
+flag secretspec
+  description:
+    Resolve and store Cachix credentials via SecretSpec (https://secretspec.dev).
+    The secretspec-ipc library is a build dependency. Only SecretSpec
+    operations require the secretspec executable (0.21 or newer) on PATH.
+
+  default:     True
+  manual:      True
+
 common defaults
   build-depends:      base >=4.7 && <5
   default-extensions:
@@ -89,6 +98,7 @@ library
     Cachix.Client.PushQueue
     Cachix.Client.Retry
     Cachix.Client.Secrets
+    Cachix.Client.SecretSpec
     Cachix.Client.Servant
     Cachix.Client.Terminal
     Cachix.Client.URI
@@ -225,6 +235,13 @@ library
       , crypton  <1.1
       , memory
 
+  if flag(secretspec)
+    build-depends:
+      , secretspec-ipc  >=0.1 && <0.2
+      , toml-parser     >=2   && <3
+
+    cpp-options:   -DUSE_SECRETSPEC
+
   -- These versions are pinned in hercules-ci-cnix-store
   pkgconfig-depends: nix-store
 
@@ -291,6 +308,7 @@ test-suite cachix-test
     NixVersionSpec
     PushSpec
     RetrySpec
+    SecretSpecSpec
     ServantSpec
     Spec
     StalledServer
@@ -327,6 +345,7 @@ test-suite cachix-test
     , servant-client-core
     , stm
     , temporary
+    , text
     , time
     , unix
     , unliftio

@@ -36,7 +36,7 @@ main = displayConsoleRegions $ do
 
   let cachixOptions = cachixoptions env
   case command of
-    AuthToken token -> Command.authtoken env token
+    AuthToken source store -> Command.authtoken env source store
     Config configCommand -> Config.run cachixOptions configCommand
     Daemon (DaemonDoctor daemonOptions) -> Command.daemonDoctor env daemonOptions
     Daemon (DaemonRun daemonOptions pushOptions mcacheName) -> Daemon.start env daemonOptions pushOptions mcacheName
@@ -46,7 +46,7 @@ main = displayConsoleRegions $ do
     DeployCommand (DeployOptions.Agent opts) -> AgentCommand.run cachixOptions opts
     DeployCommand (DeployOptions.Activate opts) -> ActivateCommand.run env opts
     Doctor doctorOptions -> Command.doctor env doctorOptions
-    GenerateKeypair name -> Command.generateKeypair env name
+    GenerateKeypair name store -> Command.generateKeypair env name store
     Import pushOptions name uri -> Command.import' env pushOptions name uri
     Pin pinArgs -> Command.pin env pinArgs
     PinGet pinArgs -> Command.getPin env pinArgs

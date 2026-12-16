@@ -10,11 +10,12 @@
 , lzma-conduit, megaparsec, microlens, netrc, network, nix
 , nix-narinfo, optparse-applicative, pqueue, pretty-terminal
 , prettyprinter, process, protolude, ram, resourcet, retry
-, safe-exceptions, servant, servant-auth, servant-auth-client
-, servant-client, servant-client-core, servant-conduit, stm
-, stm-chans, stm-conduit, systemd, temporary, text, time
-, transformers, unix, unliftio, unliftio-core, unordered-containers
-, uri-bytestring, uuid, vector, versions, websockets, wuss
+, safe-exceptions, secretspec-ipc, servant, servant-auth
+, servant-auth-client, servant-client, servant-client-core
+, servant-conduit, stm, stm-chans, stm-conduit, systemd, temporary
+, text, time, toml-parser, transformers, unix, unliftio
+, unliftio-core, unordered-containers, uri-bytestring, uuid, vector
+, versions, websockets, wuss
 }:
 mkDerivation {
   pname = "cachix";
@@ -33,11 +34,11 @@ mkDerivation {
     immortal inline-c-cpp katip lukko lzma-conduit megaparsec microlens
     netrc network nix-narinfo optparse-applicative pqueue
     pretty-terminal prettyprinter process protolude ram resourcet retry
-    safe-exceptions servant servant-auth servant-auth-client
-    servant-client servant-conduit stm stm-chans stm-conduit systemd
-    temporary text time transformers unix unliftio unliftio-core
-    unordered-containers uri-bytestring uuid vector versions websockets
-    wuss
+    safe-exceptions secretspec-ipc servant servant-auth
+    servant-auth-client servant-client servant-conduit stm stm-chans
+    stm-conduit systemd temporary text time toml-parser transformers
+    unix unliftio unliftio-core unordered-containers uri-bytestring
+    uuid vector versions websockets wuss
   ];
   libraryPkgconfigDepends = [ nix ];
   executableHaskellDepends = [
@@ -49,7 +50,8 @@ mkDerivation {
     extra filepath hercules-ci-cnix-store here hspec http-client
     http-client-tls http-types inline-c-cpp katip network nix-narinfo
     process protolude retry servant servant-auth-client servant-client
-    servant-client-core stm temporary time unix unliftio uuid versions
+    servant-client-core stm temporary text time unix unliftio uuid
+    versions
   ];
   testPkgconfigDepends = [ nix ];
   testToolDepends = [ hspec-discover ];

@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Cachix can now read your auth token and signing keys from [SecretSpec](https://secretspec.dev) 0.21 or later.
+  Credentials in environment variables and `cachix.dhall` still take precedence.
+- If you’ve configured a default SecretSpec provider, `cachix authtoken` and `cachix generate-keypair` save credentials there automatically.
+  Use `--no-secretspec` to save them in `cachix.dhall` or `--secretspec` to require SecretSpec.
+
 ### Changed
 
+- `cachix generate-keypair` no longer prints the private key.
 - client: require Nix 2.4 or newer, for both `cachix use` and `cachix remove`. Pre-release builds of exactly 2.4 (nixUnstable snapshots from 2019 to 2021) count as older than 2.4 and are rejected.
 - `cachix use` now writes caches to a dedicated `cachix.conf` fragment, pulled into `nix.conf` with `!include`, so cachix manages only its own file and no longer rewrites your Nix settings. Caches use `extra-substituters` / `extra-trusted-public-keys`, and inline settings written by older versions are migrated into the fragment (with a notice listing the migrated values).
 - `cachix use --output-directory` keeps writing a self-contained `nix.conf`, with no fragment involved, so shipping that single file keeps working

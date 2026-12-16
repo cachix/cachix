@@ -111,6 +111,7 @@
           release = {
             cachix = hlib.sdistTarball cachix;
             cachix-api = hlib.sdistTarball cachix-api;
+            secretspec-ipc = hlib.sdistTarball secretspec-ipc;
           };
         in
         {

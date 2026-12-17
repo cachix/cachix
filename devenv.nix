@@ -30,6 +30,8 @@
   ]
   ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.libseccomp.dev
   ++ lib.optional pkgs.stdenv.hostPlatform.isx86 pkgs.libcpuid
+  # Required by nix-store on Linux
+  ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.libseccomp.dev
   ++ [
 
     # Haskell

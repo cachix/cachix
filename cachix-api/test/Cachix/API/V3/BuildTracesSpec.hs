@@ -1,0 +1,128 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE TypeApplications #-}
+
+module Cachix.API.V3.BuildTracesSpec where
+
+import Cachix.API.V3.BuildTraces
+import Cachix.API.V3.Response
+import qualified Cachix.Nix.Signature as Signature
+import qualified Cachix.Nix.StorePath as StorePath
+import Data.Aeson (Value (..), eitherDecode, encode)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BSL
+import qualified Data.Map.Strict as Map
+import Numeric.Natural (Natural)
+import Protolude hiding (Location, trace)
+import Test.Hspec
+
+spec :: Spec
+spec = do
+  -- The value of a build trace has the fields of the build-trace-entry-v3 JSON
+  -- schema of Nix, in snake case. Nix requires both fields.
+  describe "PublishRequest" $ do
+    let request :: BSL.ByteString -> BSL.ByteString
+        request traceValue = "{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":" <> traceValue <> "}]}"
+        decodeRequest = eitherDecode @PublishRequest
+
+    it "rejects a build trace without signatures, as Nix does" $
+      decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}") `shouldSatisfy` isLeft
+
+    it "accepts an empty list of signatures" $
+      (map (signaturesOf . (\Trace {value} -> value)) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
+        `shouldBe` Right [[]]
+
+  describe "BuildTraceBatch" $ do
+    let sample output out = Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv" <*> StorePath.parseOutputName output) <*> (TraceValue <$> StorePath.parseBasename ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-" <> out) <*> pure [])
+        samples = mapMaybe (uncurry sample)
+        signedBy name (Trace key (TraceValue out _)) = Trace key (TraceValue out (maybeToList (TraceSignature <$> Signature.parseKeyName name <*> Signature.makeSignatureBytes (BS.replicate 64 0))))
+        size = fmap (length . buildTraceBatchEntries) . makeBuildTraceBatch
+
+    it "rejects a key with two outputs and names the key" $
+      first (fmap renderBatchError) (makeBuildTraceBatch (samples [("out", "a"), ("out", "b")]))
+        `shouldBe` Left (pure "Build trace g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv^out has two different output paths in the request")
+
+    it "joins the signatures of equal traces" $ do
+      let batch = makeBuildTraceBatch [signedBy name trace | name <- ["b", "a", "b"], trace <- samples [("out", "a")]]
+      (map (map (\(TraceSignature name _) -> Signature.renderKeyName name) . signaturesOf . (\(Trace _ traceValue) -> traceValue)) . buildTraceBatchEntries <$> batch) `shouldBe` Right [["a", "b"]]
+
+    it "enforces the limits" $ do
+      let keys count = samples [("out" <> show n, "a") | n <- [1 .. count :: Natural]]
+          signed count = [signedBy (show n) trace | n <- [1 .. count :: Natural], trace <- samples [("out", "a")]]
+      size (keys maxBuildTracesPerBatch) `shouldBe` Right (fromIntegral maxBuildTracesPerBatch)
+      size (keys (maxBuildTracesPerBatch + 1)) `shouldSatisfy` isLeft
+      size (signed maxSignaturesPerBuildTrace) `shouldBe` Right 1
+      size (signed (maxSignaturesPerBuildTrace + 1)) `shouldSatisfy` isLeft
+
+    it "encodes the v3 request body in snake case" $
+      (encode <$> makeBuildTraceBatch (samples [("out", "a")]))
+        `shouldBe` Right "{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[]}}]}"
+
+    it "encodes a signature with its key name" $
+      (encode <$> makeBuildTraceBatch [signedBy "cache-1" trace | trace <- samples [("out", "a")]])
+        `shouldBe` Right ("{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[{\"key_name\":\"cache-1\",\"sig\":\"" <> BSL.replicate 86 65 <> "==\"}]}}]}")
+
+  describe "BuildTraceResults" $ do
+    let decodeResults :: BSL.ByteString -> Either [Char] BuildTraceResults
+        decodeResults = eitherDecode
+        keyJson output = "\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"" <> output <> "\"}"
+        withOutcome output outcome = "{" <> keyJson output <> ",\"outcome\":\"" <> outcome <> "\"}"
+        stored output = withOutcome output "stored"
+        rejected errors = "{" <> keyJson "out" <> ",\"outcome\":\"rejected\",\"errors\":[" <> BSL.intercalate "," errors <> "]}"
+        failure code fields = "{\"code\":\"" <> code <> "\",\"message\":\"Text.\"" <> fields <> "}"
+        response results = "[" <> BSL.intercalate "," results <> "]"
+        batchOf outputs = makeBuildTraceBatch $ catMaybes [Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv" <*> StorePath.parseOutputName output) <*> (TraceValue <$> StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo" <*> pure []) | output <- outputs]
+        outcomes outputs json = do
+          batch <- first (\(problem :| _) -> renderBatchError problem) (batchOf outputs)
+          results <- first toS (decodeResults json)
+          first (\(mismatch :| _) -> renderResultsMismatch mismatch) (Map.elems <$> matchBuildTraceResults batch results)
+
+    it "decodes and encodes each outcome" $ do
+      let conflictField = ",\"existing_out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\""
+          conflict = maybeToList ((\existing -> KeyConflict {existingOutPath = existing}) <$> StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo")
+          roundTrips json expected = do
+            outcomes ["out"] json `shouldBe` Right expected
+            (decodeResults . encode =<< decodeResults json) `shouldBe` decodeResults json
+      response [stored "out"] `roundTrips` [OutcomeStored]
+      response [withOutcome "out" "deferred"] `roundTrips` [OutcomeUnknown "deferred"]
+      response [rejected [failure "invalid_signature" ""]] `roundTrips` [OutcomeRejected (pure (Known InvalidSignature))]
+      response [rejected [failure "key_conflict" conflictField, failure "invalid_signature" ""]]
+        `roundTrips` [OutcomeRejected (Known <$> errors) | Just errors <- [nonEmpty (conflict <> [InvalidSignature])]]
+
+    it "encodes each outcome" $ do
+      let make outcome = encode <$> (makeBuildTraceResults (const (Just outcome)) =<< either (const Nothing) Just (batchOf ["out"]))
+          message code = encode (codeMessage code)
+      make OutcomeStored `shouldBe` Just (response [stored "out"])
+      make (OutcomeUnknown "deferred") `shouldBe` Just (response [withOutcome "out" "deferred"])
+      make (OutcomeRejected (Known InvalidSignature :| [Unknown RawError {code = "other", message = "Text.", fields = Map.singleton "since" (Number 3)}]))
+        `shouldBe` Just ("[{\"errors\":[{\"code\":\"invalid_signature\",\"message\":" <> message InvalidSignature <> "},{\"code\":\"other\",\"message\":\"Text.\",\"since\":3}]," <> keyJson "out" <> ",\"outcome\":\"rejected\"}]")
+
+    it "treats only stored as stored" $
+      map isStored [OutcomeStored, OutcomeRejected (pure (Known InvalidSignature)), OutcomeUnknown "deferred"] `shouldBe` [True, False, False]
+
+    it "keeps an error that it does not know, also a known code without its fields" $ do
+      let errorsOf json = concatMap (\case OutcomeRejected errors -> toList errors; _ -> []) <$> outcomes ["out"] (response [rejected [json]])
+      errorsOf (failure "other" ",\"since\":3") `shouldBe` Right [Unknown RawError {code = "other", message = "Text.", fields = Map.singleton "since" (Number 3)}]
+      errorsOf (failure "key_conflict" "") `shouldBe` Right [Unknown RawError {code = "key_conflict", message = "Text.", fields = mempty}]
+      errorsOf (failure "key_conflict" ",\"existing_out_path\":3") `shouldBe` Right [Unknown RawError {code = "key_conflict", message = "Text.", fields = Map.singleton "existing_out_path" (Number 3)}]
+
+    it "rejects a rejection without errors, and two results for one key" $
+      for_ [["{" <> keyJson "out" <> ",\"outcome\":\"rejected\"}"], [rejected []], [stored "out", stored "out"]] $ \results ->
+        decodeResults (response results) `shouldSatisfy` isLeft
+
+    it "rejects an absent result and a result that the batch did not ask for" $ do
+      outcomes ["dev", "out"] (response [stored "out"])
+        `shouldBe` Left "The response has no result for build trace g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv^dev"
+      outcomes ["out"] (response [stored "dev", stored "out"])
+        `shouldBe` Left "The response has a result for build trace g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv^dev, which was not in the request"
+
+    it "has an outcome for each trace of the batch, or no results" $ do
+      let make outcome = encode <$> (makeBuildTraceResults outcome =<< either (const Nothing) Just (batchOf ["dev", "out"]))
+      make (const (Just OutcomeStored)) `shouldSatisfy` isJust
+      make (\(TraceKey _ output) -> if StorePath.renderOutputName output == "dev" then Just OutcomeStored else Nothing) `shouldBe` Nothing
+
+    it "is the data of a success, with warnings" $ do
+      let json = "{\"data\":" <> response [stored "out"] <> ",\"warnings\":[{\"code\":\"signature_ignored\",\"message\":\"Text.\",\"location\":{\"in\":\"body\",\"pointer\":\"/build_traces/0/value/signatures/1\"},\"key_name\":\"other-1\"}]}"
+          decoded = eitherDecode json :: Either [Char] (Success PublishWarning BuildTraceResults)
+      (successWarnings <$> decoded)
+        `shouldBe` Right (toWarnings [Known (Specific SignatureIgnored {location = InBody (Pointer [Member "build_traces", Index 0, Member "value", Member "signatures", Index 1]), keyName = name}) | Just name <- [Signature.parseKeyName "other-1"]])
+      (eitherDecode . encode =<< decoded) `shouldBe` decoded

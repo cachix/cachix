@@ -28,6 +28,7 @@
     pkgs.libgit2
     pkgs.pcre2
   ]
+  ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.libseccomp.dev
   ++ lib.optional pkgs.stdenv.hostPlatform.isx86 pkgs.libcpuid
   ++ [
 

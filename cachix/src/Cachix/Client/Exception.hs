@@ -27,6 +27,7 @@ data CachixException
   | NixConfParseError Text
   | NixConfReadFailed Text
   | NixConfWriteFailed Text
+  | SecretSpecError Text
   deriving (Show, Typeable)
 
 instance Exception CachixException where
@@ -54,3 +55,4 @@ instance Exception CachixException where
   displayException (NixConfParseError s) = toS s
   displayException (NixConfReadFailed s) = toS s
   displayException (NixConfWriteFailed s) = toS s
+  displayException (SecretSpecError s) = toS s

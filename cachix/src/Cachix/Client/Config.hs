@@ -11,6 +11,7 @@ module Cachix.Client.Config
     -- Auth token helpers
     getAuthTokenRequired,
     getAuthTokenMaybe,
+    getLocalAuthToken,
     setAuthToken,
     noAuthTokenError,
     -- Config
@@ -27,6 +28,7 @@ where
 
 import Cachix.Client.Config.Orphans ()
 import Cachix.Client.Exception (CachixException (..))
+import Cachix.Client.SecretSpec qualified as SecretSpec
 import Cachix.Client.URI as URI
 import Control.Exception.Safe qualified as Safe
 import Data.Either.Extra (eitherToMaybe)
@@ -146,13 +148,17 @@ getAuthTokenRequired config = do
     Just authtoken -> return authtoken
     Nothing -> throwIO $ NoConfig $ toS noAuthTokenError
 
--- get auth token from env variable or fallback to config
+-- | Check existing credentials without triggering password manager prompts.
+getLocalAuthToken :: Config -> IO (Maybe Token)
+getLocalAuthToken config = do
+  token <- lookupEnv "CACHIX_AUTH_TOKEN"
+  return $ (Token . toS <$> token) <|> getAuthTokenFromConfig config
+
 getAuthTokenMaybe :: Config -> IO (Maybe Token)
-getAuthTokenMaybe config = do
-  maybeAuthToken <- lookupEnv "CACHIX_AUTH_TOKEN"
-  case maybeAuthToken of
-    Just token -> return $ Just $ Token (toS token)
-    Nothing -> return $ getAuthTokenFromConfig config
+getAuthTokenMaybe config =
+  getLocalAuthToken config >>= \case
+    Just token -> return $ Just token
+    Nothing -> fmap (Token . toS) <$> SecretSpec.getAuthToken
 
 noAuthTokenError :: Text
 noAuthTokenError =
@@ -169,6 +175,12 @@ b) Via configuration file:
 
 $ cachix authtoken <token...>
   |]
+    <> secretspecOption
+  where
+    secretspecOption
+      | SecretSpec.supported =
+          "\n\nc) Via secretspec (https://secretspec.dev), by declaring CACHIX_AUTH_TOKEN in your project's secretspec.toml. When secretspec is configured, `cachix authtoken` stores the token there by default (run it without arguments for a hidden prompt)."
+      | otherwise = ""
 
 -- Setters
 

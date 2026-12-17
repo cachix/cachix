@@ -12,3 +12,7 @@ cradle:
       component: "cachix-api:lib:cachix-api"
     - path: "./cachix-api/test"
       component: "cachix-api:test:cachix-api-test"
+    - path: "./secretspec-ipc"
+      component: "secretspec-ipc:lib:secretspec-ipc"
+    - path: "./secretspec-ipc/test"
+      component: "secretspec-ipc:test:secretspec-ipc-test"

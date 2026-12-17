@@ -4,6 +4,51 @@ on:
   workflow_call:
 
 jobs:
+  secretspec-ipc:
+    runs-on: ubuntu-latest
+    concurrency: publish-secretspec-ipc
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Check and package secretspec-ipc
+      id: package
+      working-directory: secretspec-ipc
+      run: |
+        cabal check
+        cabal sdist --ignore-project
+        package=$(basename dist-newstyle/sdist/secretspec-ipc-*.tar.gz .tar.gz)
+        tag="secretspec-ipc-v${package#secretspec-ipc-}"
+        existing=$(git ls-remote --tags origin "refs/tags/$tag")
+        if [[ -z "$existing" ]]; then
+          echo "unreleased=$package" >> "$GITHUB_OUTPUT"
+        fi
+
+    # hackage-publish skips versions already on Hackage. Tag after upload
+    # so a failed first publication can be retried without a version bump.
+    - name: Publish secretspec-ipc to Hackage
+      if: steps.package.outputs.unreleased
+      uses: haskell-actions/hackage-publish@v1.1
+      with:
+        hackageServer: https://hackage.haskell.org
+        hackageToken: ${{ secrets.HACKAGE_AUTH_TOKEN }}
+        packagesPath: secretspec-ipc/dist-newstyle/sdist
+        publish: true
+
+    # The upload action treats every non-404 response as an existing version.
+    - name: Verify the version is available before tagging
+      if: steps.package.outputs.unreleased
+      env:
+        PACKAGE: ${{ steps.package.outputs.unreleased }}
+      run: |
+        curl --fail --silent --show-error --retry 3 --output /dev/null \
+          "https://hackage.haskell.org/package/$PACKAGE/secretspec-ipc.cabal"
+
+    - uses: sol/haskell-autotag@v1
+      if: steps.package.outputs.unreleased
+      with:
+        package-path: secretspec-ipc
+        prefix: secretspec-ipc-v
+
   autotag:
     runs-on: ubuntu-latest
     outputs:
@@ -42,7 +87,7 @@ jobs:
     - name: Publish to Hackage
       uses: haskell-actions/hackage-publish@v1.1
       with:
-        # http://hackage.haskell.org/users/account-management
+        hackageServer: https://hackage.haskell.org
         hackageToken: ${{ secrets.HACKAGE_AUTH_TOKEN }}
         publish: true
 
@@ -50,4 +95,4 @@ jobs:
       env:
         CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
         CACHIX_SIGNING_KEY: ${{ secrets.CACHIX_SIGNING_KEY }}
-      run: cachix pin cachix ${{ github.ref_name }} $(nix build '.#cachix' --impure --print-out-paths)
+      run: cachix pin cachix "${{ github.ref_name }}" "$(nix build '.#cachix' --impure --print-out-paths)"

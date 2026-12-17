@@ -6,7 +6,7 @@
     nixfmt = {
       enable = true;
       # Keep generated expressions in cabal2nix's format.
-      excludes = [ "^cachix(-api)?/default\\.nix$" ];
+      excludes = [ "^(cachix(-api)?|secretspec-ipc)/default\\.nix$" ];
     };
     ormolu.enable = true;
     shellcheck.enable = true;

@@ -22,6 +22,7 @@ import Protolude
 import Servant.API ((:-))
 
 data API route = API
-  { publishBuildTraces :: route :- PublishBuildTraces
+  { publishBuildTraces :: route :- PublishBuildTraces,
+    missingBuildTraces :: route :- MissingBuildTraces
   }
   deriving (Generic)

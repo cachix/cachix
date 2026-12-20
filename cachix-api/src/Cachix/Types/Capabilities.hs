@@ -11,6 +11,7 @@ module Cachix.Types.Capabilities
   ( -- * Names
     CapabilityName (..),
     publishBuildTraces,
+    buildTraceDependencies,
 
     -- * Capabilities
     Capabilities,
@@ -42,9 +43,14 @@ newtype CapabilityName = CapabilityName {renderCapabilityName :: Text}
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData, FromJSON, ToJSON, FromJSONKey, ToJSONKey)
 
--- | The cache accepts build traces at @POST \/api\/v3\/caches\/{cache}\/build-traces@.
+-- | The cache accepts build traces at @POST \/api\/v1\/cache\/{cache}\/build-traces@.
 publishBuildTraces :: CapabilityName
 publishBuildTraces = CapabilityName "publish-build-traces"
+
+-- | The cache accepts build trace dependency edges, missing-trace queries at
+-- @POST \/api\/v1\/cache\/{cache}\/build-traces\/missing@, and @buildTraceRoots@ on pin.
+buildTraceDependencies :: CapabilityName
+buildTraceDependencies = CapabilityName "build-trace-dependencies"
 
 -- | A set of capabilities with their parameters.
 newtype Capabilities = Capabilities (Map CapabilityName Object)

@@ -61,6 +61,58 @@ spec = do
       (encode <$> makeBuildTraceBatch [signedBy "cache-1" trace | trace <- samples [("out", "a")]])
         `shouldBe` Right ("{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[{\"key_name\":\"cache-1\",\"sig\":\"" <> BSL.replicate 86 65 <> "==\"}]}}]}")
 
+    it "validates and encodes trace, derivation, and output dependencies" $ do
+      let drvA = fromMaybe (panic "bad drvA") $ StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv"
+          drvB = fromMaybe (panic "bad drvB") $ StorePath.parseDerivationBasename "00000000000000000000000000000002-b.drv"
+          drvH = fromMaybe (panic "bad drvH") $ StorePath.parseDerivationBasename "00000000000000000000000000000004-hub.drv"
+          outName = fromMaybe (panic "bad out") $ StorePath.parseOutputName "out"
+          keyA = TraceKey drvA outName
+          keyB = TraceKey drvB outName
+          outI = fromMaybe (panic "bad outI") $ StorePath.parseBasename "00000000000000000000000000000003-ia-app"
+          srcA = SourceTrace drvA outName
+          srcB = SourceTrace drvB outName
+          srcH = SourceDerivation drvH
+          srcI = SourceOutput outI
+          entryB = DependencyEntry srcB (Just [keyA]) (Just [drvH])
+          entryH = DependencyEntry srcH (Just [keyA]) Nothing
+          entryI = DependencyEntry srcI (Just [keyB]) (Just [drvH])
+      -- Valid DAG edges for trace, derivation, and output sources
+      case makeBuildTraceBatchWithDeps [] [entryB, entryH, entryI] of
+        Left errs -> expectationFailure (show errs)
+        Right batch -> do
+          buildTraceBatchDependencies batch `shouldBe` [entryB, entryH, entryI]
+          (eitherDecode @PublishRequest (encode batch) <&> (\PublishRequest {dependencies} -> dependencies))
+            `shouldBe` Right (Just [entryB, entryH, entryI])
+      -- Self-loops rejected (both trace and derivation)
+      makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (Just [keyA]) Nothing]
+        `shouldBe` Left (pure (SelfDependency srcA 0 0))
+      makeBuildTraceBatchWithDeps [] [DependencyEntry srcH Nothing (Just [drvH])]
+        `shouldBe` Left (pure (SelfDependency srcH 0 0))
+      -- 2-node trace cycle rejected
+      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (Just [keyB]) Nothing, DependencyEntry srcB (Just [keyA]) Nothing] of
+        Left (DependencyCycle _ :| []) -> pure ()
+        other -> expectationFailure ("expected cycle error, got: " <> show other)
+      -- Cross-kind cycle (trace -> derivation -> trace) rejected
+      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA Nothing (Just [drvH]), DependencyEntry srcH (Just [keyA]) Nothing] of
+        Left (DependencyCycle _ :| []) -> pure ()
+        other -> expectationFailure ("expected cross-kind cycle error, got: " <> show other)
+      -- Same drv_hash with different drv_path suffix rejected as ConflictingOutputs
+      let sameHash1 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
+          sameHash2 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-b.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
+      makeBuildTraceBatch [sameHash1, sameHash2] `shouldSatisfy` isLeft
+
+  describe "MissingTracesBatch" $ do
+    it "deduplicates keys and enforces the limit" $ do
+      let keyA = fromMaybe (panic "bad keyA") $ TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv" <*> StorePath.parseOutputName "out"
+      (missingTracesBatchKeys <$> makeMissingTracesBatch [keyA, keyA]) `shouldBe` Right [keyA]
+      let manyKeys n =
+            catMaybes
+              [ TraceKey <$> StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv" <*> StorePath.parseOutputName ("out" <> show i)
+              | i <- [1 .. n :: Natural]
+              ]
+      (length . missingTracesBatchKeys <$> makeMissingTracesBatch (manyKeys maxMissingKeysPerBatch)) `shouldBe` Right (fromIntegral maxMissingKeysPerBatch)
+      makeMissingTracesBatch (manyKeys (maxMissingKeysPerBatch + 1)) `shouldSatisfy` isLeft
+
   describe "BuildTraceResults" $ do
     let decodeResults :: BSL.ByteString -> Either [Char] BuildTraceResults
         decodeResults = eitherDecode

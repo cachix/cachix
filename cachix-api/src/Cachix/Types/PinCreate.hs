@@ -1,6 +1,7 @@
 module Cachix.Types.PinCreate where
 
-import Data.Aeson (FromJSON, ToJSON)
+import Cachix.API.V3.BuildTraces (TraceKey)
+import Data.Aeson (FromJSON (..), Options (..), ToJSON (..), defaultOptions, genericParseJSON, genericToJSON)
 import qualified Data.OpenApi as OpenApi
 import qualified Data.Swagger as Swagger
 import Protolude
@@ -16,6 +17,16 @@ data PinCreate = PinCreate
   { name :: Text,
     storePath :: Text,
     artifacts :: [Text],
-    keep :: Maybe Keep
+    keep :: Maybe Keep,
+    buildTraceRoots :: Maybe [TraceKey]
   }
-  deriving (Show, Eq, Generic, ToJSON, FromJSON, Swagger.ToSchema, OpenApi.ToSchema)
+  deriving (Show, Eq, Generic, Swagger.ToSchema, OpenApi.ToSchema)
+
+pinCreateJsonOptions :: Options
+pinCreateJsonOptions = defaultOptions {omitNothingFields = True}
+
+instance ToJSON PinCreate where
+  toJSON = genericToJSON pinCreateJsonOptions
+
+instance FromJSON PinCreate where
+  parseJSON = genericParseJSON pinCreateJsonOptions

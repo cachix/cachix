@@ -35,6 +35,7 @@ module Cachix.Nix.StorePath
     parseDerivationBasename,
     renderDerivationBasename,
     derivationBasename,
+    derivationBasenameHash,
 
     -- * Output names
     OutputName,
@@ -156,6 +157,9 @@ renderDerivationBasename = renderBasename . derivationBasename
 derivationBasename :: DerivationBasename -> Basename
 derivationBasename (DerivationBasename basename) = basename
 
+derivationBasenameHash :: DerivationBasename -> StorePathHashPart
+derivationBasenameHash = basenameHash . derivationBasename
+
 -- | The name of a derivation output, such as @out@ or @dev@.
 -- Nix requires the same characters as in a store path name.
 newtype OutputName = OutputName Text
@@ -179,11 +183,19 @@ parseJSONWith :: Prelude.String -> Text -> (Text -> Maybe a) -> Aeson.Value -> A
 parseJSONWith typeName expected parser =
   withText typeName $ either (Prelude.fail . toS) pure . parseWith expected parser
 
-storePathNameExpected, basenameExpected, derivationBasenameExpected, outputNameExpected :: Text
+storePathNameExpected, storePathHashPartExpected, basenameExpected, derivationBasenameExpected, outputNameExpected :: Text
 storePathNameExpected = "a valid store path name"
+storePathHashPartExpected = "a 32-character Nix base-32 store path hash"
 basenameExpected = "a store path basename"
 derivationBasenameExpected = "a store path basename that ends in .drv"
 outputNameExpected = "a valid output name"
+
+instance FromJSON StorePathHashPart where
+  parseJSON = parseJSONWith "StorePathHashPart" storePathHashPartExpected parseStorePathHashPart
+
+instance ToJSON StorePathHashPart where
+  toJSON = toJSON . renderStorePathHashPart
+  toEncoding = toEncoding . renderStorePathHashPart
 
 instance FromJSON StorePathName where
   parseJSON = parseJSONWith "StorePathName" storePathNameExpected parseStorePathName
@@ -234,6 +246,9 @@ instance ToHttpApiData OutputName where
 -- Swagger and OpenAPI schemas. These types are strings in JSON, so each one uses
 -- the schema of 'Text'.
 
+instance Swagger.ToSchema StorePathHashPart where
+  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
+
 instance Swagger.ToSchema StorePathName where
   declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
 
@@ -245,6 +260,9 @@ instance Swagger.ToSchema DerivationBasename where
 
 instance Swagger.ToSchema OutputName where
   declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
+
+instance OpenApi.ToSchema StorePathHashPart where
+  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
 
 instance OpenApi.ToSchema StorePathName where
   declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)

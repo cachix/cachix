@@ -6,6 +6,7 @@ module Cachix.Client.Command.Watch
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.Command.Push
 import Cachix.Client.Config qualified as Config
 import Cachix.Client.Env (Env (..))
@@ -17,7 +18,7 @@ import Cachix.Client.OptionsParser
     defaultKeepAliveInterval,
     defaultKeepAliveTimeout,
   )
-import Cachix.Client.Push
+import Cachix.Client.Push (PushParams (..))
 import Cachix.Client.WatchStore qualified as WatchStore
 import Cachix.Daemon qualified as Daemon
 import Cachix.Daemon.Log qualified as Daemon.Log
@@ -25,20 +26,27 @@ import Cachix.Daemon.NarinfoQuery (NarinfoQueryOptions)
 import Cachix.Daemon.PostBuildHook qualified as Daemon.PostBuildHook
 import Cachix.Daemon.Progress qualified as Daemon.Progress
 import Cachix.Daemon.Types
+import Cachix.Daemon.Types.Daemon qualified as Daemon.Types
 import Cachix.Types.BinaryCache (BinaryCacheName)
+import Cachix.Types.BinaryCache qualified as BinaryCache
+import Cachix.Types.Capabilities qualified as Capabilities
 import Conduit
 import Control.Concurrent.Async qualified as Async
+import Control.Exception.Safe (catchAny)
 import Data.Conduit.Combinators qualified as C
 import Data.Conduit.TMChan qualified as C
 import Data.Generics.Labels ()
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Set qualified as Set
 import Data.Text.IO (hGetLine)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import Hercules.CNix.Store (withStore)
+import Hercules.CNix.Store (storeDir, withStore)
 import Protolude hiding (toS)
 import Protolude.Conv
 import Servant.Conduit ()
 import System.Console.Pretty
 import System.Environment (getEnvironment, lookupEnv)
+import System.FSNotify qualified as FSNotify
 import System.IO.Error (isEOFError)
 import System.IO.Temp (withTempFile)
 import System.Posix.Signals qualified as Signals
@@ -46,8 +54,12 @@ import System.Process qualified
 
 watchStore :: Env -> PushOptions -> Text -> IO ()
 watchStore env opts name = do
-  withPushParams env opts name $ \pushParams ->
-    WatchStore.startWorkers (pushParamsStore pushParams) (numJobs opts) pushParams
+  withPushParamsWithCacheInfo env opts name $ \pushParams cacheInfo ->
+    WatchStore.startWorkersWithTraces
+      (pushParamsStore pushParams)
+      (numJobs opts)
+      pushParams
+      (publishTracesForPaths env pushParams cacheInfo)
 
 -- | Run a command and upload any new paths to the binary cache.
 --
@@ -96,21 +108,62 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
         logger <- Daemon.Log.new Daemon.Log.namespace (Just logHandle) logLevel
         exitCode <- Daemon.Log.withLogger logger $ \registeredLogger -> do
           daemon <- Daemon.new env store daemonOptions registeredLogger pushOpts cacheName
+          observedDrvsRef <- newIORef (Set.empty :: Set FilePath)
 
-          bracket (startDaemonThread daemon) (shutdownDaemonThread daemon logHandle) $ \_ -> do
-            processEnv <- getEnvironment
-            let newProcessEnv = Daemon.PostBuildHook.modifyEnv (Daemon.PostBuildHook.envVar hookEnv) processEnv
-            let process =
-                  (System.Process.proc (toS cmd) (toS <$> args))
-                    { System.Process.std_out = System.Process.Inherit,
-                      System.Process.env = Just newProcessEnv,
-                      System.Process.delegate_ctlc = True
-                    }
-            System.Process.withCreateProcess process $ \_ _ _ processHandle ->
-              System.Process.waitForProcess processHandle
+          exitCode' <- bracket (startDaemonThread daemon) (shutdownDaemonThread daemon logHandle) $ \_ ->
+            withDrvWatcher store observedDrvsRef $ do
+              processEnv <- getEnvironment
+              let newProcessEnv = Daemon.PostBuildHook.modifyEnv (Daemon.PostBuildHook.envVar hookEnv) processEnv
+              let process =
+                    (System.Process.proc (toS cmd) (toS <$> args))
+                      { System.Process.std_out = System.Process.Inherit,
+                        System.Process.env = Just newProcessEnv,
+                        System.Process.delegate_ctlc = True
+                      }
+              System.Process.withCreateProcess process $ \_ _ _ processHandle ->
+                System.Process.waitForProcess processHandle
+
+          -- Publish build traces and early-cutoff dependency edges for all
+          -- .drv files observed in the Nix store during the command execution.
+          observedDrvs <- Set.toAscList <$> readIORef observedDrvsRef
+          let bc = Daemon.Types.daemonBinaryCache daemon
+              cacheInfo =
+                PushCacheInfo
+                  { pciCapabilities = BinaryCache.capabilities bc,
+                    pciPublicSigningKeys = BinaryCache.publicSigningKeys bc
+                  }
+              pushParams = pmPushParams (Daemon.Types.daemonPushManager daemon)
+          when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo) && not (null observedDrvs)) $
+            ( do
+                chain <- BuildTrace.resolveChain store observedDrvs
+                forM_ (BuildTrace.rcWarnings chain) $ \w ->
+                  putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
+                report <- publishTracesForChain env pushParams cacheInfo chain
+                forM_ (BuildTrace.porWarnings report) $ \w ->
+                  putErrText $ color Yellow $ "Warning: build traces: " <> w
+                forM_ (BuildTrace.porErrors report) $ \err ->
+                  putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> err
+            )
+              `catchAny` \err ->
+                putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> toS (displayException err)
+
+          pure exitCode'
 
         exitWith exitCode
   where
+    withDrvWatcher store ref action = do
+      storeDirPath <- toS . decodeUtf8With lenientDecode <$> storeDir store
+      FSNotify.withManager $ \mgr -> do
+        stopWatch <-
+          FSNotify.watchDir
+            mgr
+            storeDirPath
+            (\case FSNotify.Removed fp _ _ -> ".drv.lock" `isSuffixOf` fp; _ -> False)
+            (\case FSNotify.Removed fp _ _ -> atomicModifyIORef' ref (\s -> (Set.insert (take (length fp - 5) fp) s, ())); _ -> pass)
+            `catchAny` \err -> do
+              putErrText $ color Yellow $ "Warning: could not watch store for .drv files: " <> toS (displayException err)
+              pure pass
+        action `finally` stopWatch
     -- Launch the daemon in the background and subscribe to all push events
     startDaemonThread daemon = do
       daemonThread <- Async.async $ Daemon.run daemon
@@ -151,7 +204,7 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
 -- Prefer to use the more granular 'watchExecDaemon' whenever possible.
 watchExecStore :: Env -> PushOptions -> BinaryCacheName -> Text -> [Text] -> IO ()
 watchExecStore env pushOpts name cmd args =
-  withPushParams env pushOpts name $ \pushParams -> do
+  withPushParamsWithCacheInfo env pushOpts name $ \pushParams cacheInfo -> do
     stdoutOriginal <- hDuplicate stdout
     let process =
           (System.Process.proc (toS cmd) (toS <$> args))
@@ -159,7 +212,11 @@ watchExecStore env pushOpts name cmd args =
             }
         watch = do
           hDuplicateTo stderr stdout -- redirect all stdout to stderr
-          WatchStore.startWorkers (pushParamsStore pushParams) (numJobs pushOpts) pushParams
+          WatchStore.startWorkersWithTraces
+            (pushParamsStore pushParams)
+            (numJobs pushOpts)
+            pushParams
+            (publishTracesForPaths env pushParams cacheInfo)
 
     (_, exitCode) <-
       Async.concurrently watch $ do

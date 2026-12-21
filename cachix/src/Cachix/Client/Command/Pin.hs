@@ -2,6 +2,7 @@ module Cachix.Client.Command.Pin (pin, getPin) where
 
 import Cachix.API qualified as API
 import Cachix.API.Error
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.CNix (formatStorePathWarning, resolveStorePath)
 import Cachix.Client.Config qualified as Config
 import Cachix.Client.Env (Env (..))
@@ -24,20 +25,24 @@ import System.Directory (doesFileExist)
 pin :: Env -> PinOptions -> IO ()
 pin env pinOpts = do
   authToken <- Config.getAuthTokenRequired (config env)
-  storePath <- withStore $ \store -> do
+  (storePath, mTraceRoots) <- withStore $ \store -> do
     let filePath = toS (pinStorePath pinOpts)
     resolveStorePath store filePath >>= \case
       Left err -> do
         putErrText $ formatStorePathWarning filePath err
         exitFailure
-      Right sp -> storePathToPath store sp
+      Right sp -> do
+        p <- storePathToPath store sp
+        roots <- BuildTrace.resolvePinTraceRoots store sp
+        pure (p, roots)
   traverse_ (validateArtifact (toS storePath)) (pinArtifacts pinOpts)
   let pinCreate =
         PinCreate.PinCreate
           { name = pinName pinOpts,
             storePath = toS storePath,
             artifacts = pinArtifacts pinOpts,
-            keep = pinKeep pinOpts
+            keep = pinKeep pinOpts,
+            buildTraceRoots = mTraceRoots
           }
   void $
     escalate

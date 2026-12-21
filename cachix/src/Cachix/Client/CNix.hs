@@ -17,8 +17,10 @@ module Cachix.Client.CNix
     filterInvalidStorePaths,
     followLinksToStorePath,
 
-    -- * Path info
+    -- * Path info & build traces
     validPathInfoCA,
+    queryBuildTrace,
+    parseRealisationPayload,
 
     -- * Error handling
     NixError (..),
@@ -27,10 +29,14 @@ module Cachix.Client.CNix
   )
 where
 
+import Cachix.Nix.BuildTrace (BuildTraceKey (..), BuildTraceValue (..))
+import Cachix.Nix.Signature (parseSignature)
+import Cachix.Nix.StorePath (parseBasename, renderDerivationBasename, renderOutputName)
 import Data.ByteString.Unsafe (unsafePackMallocCString)
+import Data.Text qualified as T
 import Foreign.ForeignPtr (ForeignPtr)
 import Foreign.Ptr (nullPtr)
-import Hercules.CNix.Store (Store, StorePath)
+import Hercules.CNix.Store (Store (..), StorePath)
 import Hercules.CNix.Store qualified as Store
 import Hercules.CNix.Store.Context (Ref, ValidPathInfo, context)
 import Language.C.Inline.Cpp qualified as C
@@ -38,18 +44,55 @@ import Language.C.Inline.Cpp.Exception
 import Protolude
 import System.Console.Pretty (Color (..), Style (..), color, style)
 
-C.context context
+C.context (context <> C.bsCtx)
+
+C.include "<nix/store/path.hh>"
 
 C.include "<nix/store/path-info.hh>"
 
 C.include "<nix/store/content-address.hh>"
 
--- A copy of the refValidPathInfo typedef from hercules-ci-cnix/store.hxx.
--- The copy avoids the include of store.hxx, which fails outside the
--- hercules-ci-cnix-store build: only that build defines NIX_IS_AT_LEAST.
-C.verbatim "typedef nix::ref<const nix::ValidPathInfo> refValidPathInfo;"
+C.include "<nix/store/store-api.hh>"
+
+C.include "<nix/store/realisation.hh>"
 
 C.include "<hercules-ci-cnix/string.hxx>"
+
+-- Copies of typedefs from hercules-ci-cnix/store.hxx.
+-- Copying avoids including store.hxx, which fails outside the
+-- hercules-ci-cnix-store build because only that build defines NIX_IS_AT_LEAST.
+C.verbatim "typedef nix::ref<nix::Store> refStore;"
+
+C.verbatim "typedef nix::ref<const nix::ValidPathInfo> refValidPathInfo;"
+
+C.verbatim
+  "template <typename DrvOut>\n\
+  \concept HasDrvPathBuildTrace = requires(DrvOut d, nix::StorePath sp, std::string out) {\n\
+  \  DrvOut{sp, out};\n\
+  \  { d.drvPath } -> std::convertible_to<nix::StorePath>;\n\
+  \};\n\
+  \template <typename DrvOut = nix::DrvOutput>\n\
+  \static const char * cachix_query_build_trace(nix::Store & store, std::string_view drvBase, std::string_view outName) {\n\
+  \  if constexpr (HasDrvPathBuildTrace<DrvOut>) {\n\
+  \    nix::StorePath drvSp(drvBase);\n\
+  \    std::string outputName(outName);\n\
+  \    auto realisation = store.queryRealisation(DrvOut{drvSp, outputName});\n\
+  \    if (!realisation) return nullptr;\n\
+  \    std::string encoded(realisation->outPath.to_string());\n\
+  \    for (const auto & sig : realisation->signatures) {\n\
+  \      encoded.push_back('\\n');\n\
+  \      if constexpr (requires { sig.to_string(); }) {\n\
+  \        encoded.append(sig.to_string());\n\
+  \      } else {\n\
+  \        encoded.append(sig);\n\
+  \      }\n\
+  \    }\n\
+  \    return hercules_ci_cnix::stringdup(encoded);\n\
+  \  } else {\n\
+  \    (void)store; (void)drvBase; (void)outName;\n\
+  \    return nullptr;\n\
+  \  }\n\
+  \}"
 
 -- | Error when resolving a store path
 data StorePathError
@@ -173,6 +216,41 @@ validPathInfoCA vpi = do
   if cstr == nullPtr
     then pure Nothing
     else Just . decodeUtf8With lenientDecode <$> unsafePackMallocCString cstr
+
+-- | Query a local Nix build trace (@build-trace-v2@, Nix >= 2.35) directly via
+-- @nix::Store::queryRealisation@ without spawning the @nix@ CLI.
+--
+-- Returns @Right Nothing@ when the build trace is absent or when linked
+-- against Nix < 2.35 (which does not use store-path-keyed build traces).
+queryBuildTrace :: Store -> BuildTraceKey -> IO (Either NixError (Maybe BuildTraceValue))
+queryBuildTrace (Store storePtr) (BuildTraceKey drvBase outName) =
+  ( Right <$> do
+      let drvBytes = encodeUtf8 (renderDerivationBasename drvBase)
+          outBytes = encodeUtf8 (renderOutputName outName)
+      cstr <-
+        [throwBlock| const char * {
+          auto & store = **$(refStore* storePtr);
+          return cachix_query_build_trace(
+            store,
+            std::string_view($bs-ptr:drvBytes, $bs-len:drvBytes),
+            std::string_view($bs-ptr:outBytes, $bs-len:outBytes)
+          );
+        }|]
+      if cstr == nullPtr
+        then pure Nothing
+        else parseRealisationPayload . decodeUtf8With lenientDecode <$> unsafePackMallocCString cstr
+  )
+    `catchNixError` (pure . Left)
+
+-- | Pure decoder for the newline-separated @outPath\\nsig1\\nsig2...@ payload
+-- returned by 'queryBuildTrace'.
+parseRealisationPayload :: Text -> Maybe BuildTraceValue
+parseRealisationPayload raw =
+  case T.lines raw of
+    [] -> Nothing
+    (outLine : sigLines) -> do
+      outBase <- parseBasename outLine
+      pure (BuildTraceValue outBase (mapMaybe parseSignature sigLines))
 
 data NixError = NixError
   { typ :: Maybe Text,

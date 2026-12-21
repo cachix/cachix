@@ -3,8 +3,12 @@
 module Cachix.Client.Command.Push
   ( push,
     pushStrategy,
+    PushCacheInfo (..),
     withPushParams,
     withPushParams',
+    withPushParamsWithCacheInfo,
+    publishTracesForPaths,
+    publishTracesForChain,
     handleCacheResponse,
     getPushSecret,
     getPushSecretRequired,
@@ -12,9 +16,10 @@ module Cachix.Client.Command.Push
 where
 
 import Cachix.API qualified as API
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.CNix (logStorePathWarning, resolveStorePaths)
 import Cachix.Client.Config qualified as Config
-import Cachix.Client.Env (Env (..))
+import Cachix.Client.Env (Env (..), effectiveHost)
 import Cachix.Client.Exception (CachixException (..))
 import Cachix.Client.HumanSize (humanSize)
 import Cachix.Client.OptionsParser as Options (PushOptions (..))
@@ -23,12 +28,16 @@ import Cachix.Client.Retry (retryClientM)
 import Cachix.Client.Secrets
 import Cachix.Client.Servant
 import Cachix.Client.Terminal (useInteractiveProgress)
+import Cachix.Client.URI (getBaseUrl)
 import Cachix.Types.BinaryCache (BinaryCacheName)
 import Cachix.Types.BinaryCache qualified as BinaryCache
+import Cachix.Types.Capabilities (Capabilities)
+import Cachix.Types.Capabilities qualified as Capabilities
 import Control.Exception.Safe (throwM)
 import Control.Retry (RetryStatus (rsIterNumber))
 import Data.ByteString qualified as BS
 import Data.Conduit qualified as Conduit
+import Data.List (partition)
 import Data.String.Here
 import Data.Text qualified as T
 import Hercules.CNix (StorePath)
@@ -45,6 +54,13 @@ import System.Console.Pretty
 import System.Environment (lookupEnv)
 import System.IO (hIsTerminalDevice)
 
+-- | Server metadata needed for build-trace publishing alongside a push.
+data PushCacheInfo = PushCacheInfo
+  { pciCapabilities :: Capabilities,
+    pciPublicSigningKeys :: [Text]
+  }
+  deriving stock (Eq, Show)
+
 push :: Env -> PushOptions -> BinaryCacheName -> [Text] -> IO ()
 push env opts name cliPaths = do
   hasStdin <- not <$> hIsTerminalDevice stdin
@@ -58,18 +74,72 @@ push env opts name cliPaths = do
       -- that may or may not be written to by the caller.
       -- This is somewhat like the behavior of `cat` for example.
       (_, paths) -> return paths
-  withPushParams env opts name $ \pushParams -> do
-    (errors, validPaths) <- liftIO $ resolveStorePaths (pushParamsStore pushParams) (map toS inputStorePaths)
+  withPushParamsWithCacheInfo env opts name $ \pushParams cacheInfo -> do
+    let store = pushParamsStore pushParams
+        caps = pciCapabilities cacheInfo
+        supportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces caps
+        rawFilePaths = map toS inputStorePaths
+        (drvPaths, nonDrvPaths) = partition (".drv" `isSuffixOf`) rawFilePaths
+    chain <-
+      if supportsTraces
+        then BuildTrace.resolveChain store rawFilePaths
+        else pure BuildTrace.emptyResolvedChain
+    forM_ (BuildTrace.rcWarnings chain) $ \w ->
+      putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
+    -- When the server supports build traces, push only runtime output store
+    -- paths (resolved outputs from .drv inputs plus explicit non-.drv inputs)
+    -- rather than uploading .drv NARs. On older servers, preserve legacy behavior.
+    let targetOutputPaths
+          | supportsTraces = ordNub (nonDrvPaths <> if null drvPaths then [] else BuildTrace.rcOutputPaths chain)
+          | otherwise = rawFilePaths
+    (errors, validPaths) <- liftIO $ resolveStorePaths store targetOutputPaths
     liftIO $ forM_ errors $ uncurry logStorePathWarning
     pushedPaths <-
       pushClosure
         (mapConcurrentlyBounded (numJobs opts))
         pushParams
         validPaths
-    case (length inputStorePaths, length pushedPaths) of
-      (0, _) -> putErrText "Nothing to push."
-      (_, 0) -> putErrText "Nothing to push - all store paths are already on Cachix."
+    report <- publishTracesForChain env pushParams cacheInfo chain
+    reportBuildTraceOutcome report
+    case (length inputStorePaths, length pushedPaths, null (BuildTrace.rcTraces chain)) of
+      (0, _, _) -> putErrText "Nothing to push."
+      (_, 0, True) -> putErrText "Nothing to push - all store paths are already on Cachix."
       _ -> putErrText "\nAll done."
+
+publishTracesForPaths :: Env -> PushParams IO () -> PushCacheInfo -> [FilePath] -> IO ()
+publishTracesForPaths env pushParams cacheInfo paths =
+  when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo) && not (null paths)) $ do
+    chain <- BuildTrace.resolveChain (pushParamsStore pushParams) paths
+    forM_ (BuildTrace.rcWarnings chain) $ \w ->
+      putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
+    report <- publishTracesForChain env pushParams cacheInfo chain
+    reportBuildTraceOutcome report
+
+publishTracesForChain :: Env -> PushParams m r -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO BuildTrace.PublishOutcomeReport
+publishTracesForChain env pushParams cacheInfo chain = do
+  let token = case pushParamsSecret pushParams of
+        PushToken t -> t
+        PushSigningKey t _ -> t
+      mSigningKey = case pushParamsSecret pushParams of
+        PushToken _ -> Nothing
+        PushSigningKey _ sk -> Just sk
+      domain = toS (baseUrlHost (getBaseUrl (effectiveHost env)))
+  BuildTrace.publishResolvedChain
+    (pushParamsClientEnv pushParams)
+    token
+    (pushParamsName pushParams)
+    domain
+    (pciPublicSigningKeys cacheInfo)
+    mSigningKey
+    (pciCapabilities cacheInfo)
+    chain
+
+reportBuildTraceOutcome :: BuildTrace.PublishOutcomeReport -> IO ()
+reportBuildTraceOutcome BuildTrace.PublishOutcomeReport {..} = do
+  forM_ porWarnings $ \w ->
+    putErrText $ color Yellow $ "Warning: build traces: " <> w
+  forM_ porErrors $ \err ->
+    putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> err
 
 pushStrategy :: Store -> Maybe Token -> PushOptions -> Text -> BinaryCache.CompressionMethod -> StorePath -> PushStrategy IO ()
 pushStrategy store authToken opts name compressionMethod storePath =
@@ -126,22 +196,38 @@ pushStrategy store authToken opts name compressionMethod storePath =
         onTick chunk
 
 withPushParams :: Env -> PushOptions -> BinaryCacheName -> (PushParams IO () -> IO ()) -> IO ()
-withPushParams env pushOpts name m = do
+withPushParams env pushOpts name m =
+  withPushParamsWithCacheInfo env pushOpts name (\params _ -> m params)
+
+withPushParamsWithCacheInfo :: Env -> PushOptions -> BinaryCacheName -> (PushParams IO () -> PushCacheInfo -> IO ()) -> IO ()
+withPushParamsWithCacheInfo env pushOpts name m = do
   pushSecret <- getPushSecretRequired (config env) name
-  withPushParams' env pushOpts name pushSecret m
+  withPushParamsWithCacheInfo' env pushOpts name pushSecret m
 
 withPushParams' :: Env -> PushOptions -> BinaryCacheName -> PushSecret -> (PushParams IO () -> IO ()) -> IO ()
-withPushParams' env pushOpts name pushSecret m = do
+withPushParams' env pushOpts name pushSecret m =
+  withPushParamsWithCacheInfo' env pushOpts name pushSecret (\params _ -> m params)
+
+withPushParamsWithCacheInfo' :: Env -> PushOptions -> BinaryCacheName -> PushSecret -> (PushParams IO () -> PushCacheInfo -> IO ()) -> IO ()
+withPushParamsWithCacheInfo' env pushOpts name pushSecret m = do
   let authToken = getAuthTokenFromPushSecret pushSecret
 
-  compressionMethodBackend <- case pushSecret of
-    PushSigningKey {} -> pure Nothing
+  mBinaryCache <- case pushSecret of
+    PushSigningKey tok _ -> do
+      res <- retryClientM (clientenv env) $ API.getCache cachixClient tok name
+      pure $ either (const Nothing) Just res
     PushToken token -> do
       res <- retryClientM (clientenv env) $ API.getCache cachixClient token name
       case res of
         Left err -> handleCacheResponse name authToken err
-        Right binaryCache -> pure (Just $ BinaryCache.preferredCompressionMethod binaryCache)
-  let compressionMethod =
+        Right binaryCache -> pure (Just binaryCache)
+  let compressionMethodBackend = BinaryCache.preferredCompressionMethod <$> mBinaryCache
+      cacheInfo =
+        PushCacheInfo
+          { pciCapabilities = maybe mempty BinaryCache.capabilities mBinaryCache,
+            pciPublicSigningKeys = maybe [] BinaryCache.publicSigningKeys mBinaryCache
+          }
+      compressionMethod =
         fromMaybe BinaryCache.ZSTD (head $ catMaybes [Options.compressionMethod pushOpts, compressionMethodBackend])
 
   withStore $ \store ->
@@ -159,6 +245,7 @@ withPushParams' env pushOpts name pushSecret m = do
           pushParamsStrategy = pushStrategy store authToken pushOpts name compressionMethod,
           pushParamsStore = store
         }
+      cacheInfo
 
 handleCacheResponse :: Text -> Maybe Token -> ClientError -> IO a
 handleCacheResponse name optionalAuthToken err

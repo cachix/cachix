@@ -5,12 +5,14 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE NoFieldSelectors #-}
 
 module Cachix.API.V3.ResponseSpec where
 
-import Cachix.API.V3.CacheName (CacheName (..), renderCacheName)
+import Cachix.API.V3.BuildTraces (BuildTraceError (..), PublishNotFound (..), PublishPrecondition (..), PublishWarning (..))
+import Cachix.API.V3.CacheName (CacheName (..))
 import Cachix.API.V3.Response
+import qualified Cachix.Nix.Signature as Signature
+import qualified Cachix.Nix.StorePath as StorePath
 import Data.Aeson (FromJSON, ToJSON (..), Value (..), eitherDecode, encode, object, (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -23,41 +25,16 @@ import Protolude hiding (Location)
 import Servant.API.MultiVerb (AsUnion (..))
 import Test.Hspec
 
-data TestWarning
-  = DeprecatedField {location :: Location, replacement :: Text}
-  deriving stock (Eq, Show, Generic)
+type PublishFailure = FailureResponse PublishWarning PublishNotFound PublishPrecondition
 
-instance Code TestWarning where
-  codeMessage DeprecatedField {replacement} =
-    "Use '" <> replacement <> "' instead."
+type PublishResponses = Responses 200 PublishWarning PublishNotFound PublishPrecondition Int
 
-data TestNotFound
-  = TestRouteNotFound RouteNotFound
-  | CacheNotFound {cache :: CacheName}
-  deriving stock (Eq, Show, Generic)
-
-instance Code TestNotFound where
-  codeMessage = \case
-    TestRouteNotFound route -> codeMessage route
-    CacheNotFound {cache} -> "Cache '" <> renderCacheName cache <> "' does not exist, or the auth token does not have access to it."
-
-data TestPrecondition
-  = CacheLocked {cache :: CacheName}
-  deriving stock (Eq, Show, Generic)
-
-instance Code TestPrecondition where
-  codeMessage CacheLocked {cache} = "Cache '" <> renderCacheName cache <> "' is locked."
-
-type TestFailure = FailureResponse TestWarning TestNotFound TestPrecondition
-
-type TestResponses = Responses 200 TestWarning TestNotFound TestPrecondition Int
-
-type Result = Either TestFailure (Success TestWarning Int)
+type Result = Either PublishFailure (Success PublishWarning Int)
 
 requestId :: RequestId
 requestId = RequestId UUID.nil
 
-respond :: Failure TestNotFound TestPrecondition -> Result
+respond :: Failure PublishNotFound PublishPrecondition -> Result
 respond reason = Left (FailureResponse requestId reason mempty)
 
 -- | The position of a value in the list of responses.
@@ -101,6 +78,8 @@ nilId = "\"00000000-0000-0000-0000-000000000000\""
 spec :: Spec
 spec = do
   let notFound = NotFound (Known CacheNotFound {cache = mycache})
+      keyName = fromMaybe (panic "key name") (Signature.parseKeyName "mycache-1")
+      existing = fromMaybe (panic "basename") (StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo")
       writeCache = PermissionInsufficient {required = Write, resource = Resource {kind = Cache, name = "mycache"}}
       violation location problem = Known Violation {location, problem, message = "M."}
 
@@ -117,8 +96,8 @@ spec = do
         _ -> expectationFailure "Expected an object"
 
     it "does not decode a failure without errors or with another type" $ do
-      (eitherDecode ("{\"type\":\"not_found\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[]}") :: Either [Char] (ErrorBody "not_found" Void (OrUnknown TestNotFound))) `shouldSatisfy` isLeft
-      (eitherDecode ("{\"type\":\"teapot\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"x\",\"message\":\"M.\"}]}") :: Either [Char] (ErrorBody "not_found" Void (OrUnknown TestNotFound))) `shouldSatisfy` isLeft
+      (eitherDecode ("{\"type\":\"not_found\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[]}") :: Either [Char] (ErrorBody "not_found" Void (OrUnknown PublishNotFound))) `shouldSatisfy` isLeft
+      (eitherDecode ("{\"type\":\"teapot\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"x\",\"message\":\"M.\"}]}") :: Either [Char] (ErrorBody "not_found" Void (OrUnknown PublishNotFound))) `shouldSatisfy` isLeft
 
   describe "Responses" $ do
     it "gives each failure the response of its status, and back" $ do
@@ -128,7 +107,7 @@ spec = do
               (respond (PaymentRequired (Unknown RawError {code = "plan_limit_reached", message = "M.", fields = mempty})), 3),
               (respond (PermissionDenied (Known writeCache)), 4),
               (respond notFound, 5),
-              (respond (NotFound (Known (TestRouteNotFound RouteNotFound))), 5),
+              (respond (NotFound (Known (PublishRouteNotFound RouteNotFound))), 5),
               (respond MethodNotAllowed, 6),
               (respond NotAcceptable, 7),
               (respond (ContentTooLarge (Known PayloadTooLarge {limitBytes = 1048576})), 8),
@@ -136,15 +115,15 @@ spec = do
               (respond (RateLimited (RetryAfter 2)), 10),
               (respond Internal, 11),
               (respond (Unavailable (RetryAfter 5)), 12),
-              (respond (FailedPrecondition (single (Known CacheLocked {cache = mycache}))), 13),
+              (respond (FailedPrecondition (single (Known SigningKeyMissing {cache = mycache}))), 13),
               (Right (success 3), 0)
             ]
       for_ samples $ \(sample, expected) -> do
-        position (toUnion @TestResponses sample) `shouldBe` expected
-        fromUnion @TestResponses (toUnion @TestResponses sample) `shouldBe` sample
+        position (toUnion @PublishResponses sample) `shouldBe` expected
+        fromUnion @PublishResponses (toUnion @PublishResponses sample) `shouldBe` sample
       -- Without state errors, the last response is 503.
-      let withoutState = Left (FailureResponse requestId (Unavailable (RetryAfter 5)) mempty) :: Either (FailureResponse Void TestNotFound Void) (Success Void Int)
-      position (toUnion @(Responses 200 Void TestNotFound Void Int) withoutState) `shouldBe` 12
+      let withoutState = Left (FailureResponse requestId (Unavailable (RetryAfter 5)) mempty) :: Either (FailureResponse Void PublishNotFound Void) (Success Void Int)
+      position (toUnion @(Responses 200 Void PublishNotFound Void Int) withoutState) `shouldBe` 12
 
   describe "challenge" $ do
     it "derives WWW-Authenticate from the code" $
@@ -161,14 +140,16 @@ spec = do
         `shouldBe` object ["required" .= ("write" :: Text), "resource" .= object ["kind" .= ("cache" :: Text), "name" .= ("mycache" :: Text)]]
       codeMessage writeCache `shouldBe` "The auth token does not have write permission for cache 'mycache'."
       Known RouteNotFound `roundTrips` []
-      Known (TestRouteNotFound RouteNotFound) `roundTrips` []
+      Known (PublishRouteNotFound RouteNotFound) `roundTrips` []
       Known CacheNotFound {cache = mycache} `roundTrips` ["cache"]
-      Known CacheLocked {cache = mycache} `roundTrips` ["cache"]
+      Known SigningKeyMissing {cache = mycache} `roundTrips` ["cache"]
+      Known KeyConflict {existingOutPath = existing} `roundTrips` ["existing_out_path"]
+      Known InvalidSignature `roundTrips` []
       Known UnknownField {location = body [Member "dry_run"]} `roundTrips` ["location"]
       Known UnknownParameter {location = InQuery "limit"} `roundTrips` ["location"]
-      Known DeprecatedField {location = body [Member "items", Index 0], replacement = "entries"} `roundTrips` ["location", "replacement"]
-      (Known (Common UnknownField {location = body [Member "dry_run"]}) :: OrUnknown (Warning TestWarning)) `roundTrips` ["location"]
-      (Known (Specific DeprecatedField {location = body [], replacement = "entries"}) :: OrUnknown (Warning TestWarning)) `roundTrips` ["location", "replacement"]
+      Known SignatureIgnored {location = body [Member "build_traces", Index 0], keyName} `roundTrips` ["location", "key_name"]
+      (Known (Common UnknownField {location = body [Member "dry_run"]}) :: OrUnknown (Warning PublishWarning)) `roundTrips` ["location"]
+      (Known (Specific SignatureIgnored {location = body [], keyName}) :: OrUnknown (Warning PublishWarning)) `roundTrips` ["location", "key_name"]
       violation (body []) Malformed `roundTrips` ["location"]
       violation (body [Member "a"]) Missing `roundTrips` ["location"]
       violation (InPath "cache") Invalid `roundTrips` ["location"]
@@ -196,14 +177,17 @@ spec = do
       codeName writeCache `shouldBe` "permission_insufficient"
       codeName PayloadTooLarge {limitBytes = 10} `shouldBe` "payload_too_large"
       codeName RouteNotFound `shouldBe` "route_not_found"
-      map codeName [TestRouteNotFound RouteNotFound, CacheNotFound {cache = mycache}] `shouldBe` ["route_not_found", "cache_not_found"]
-      codeName CacheLocked {cache = mycache} `shouldBe` "cache_locked"
+      map codeName [PublishRouteNotFound RouteNotFound, CacheNotFound {cache = mycache}] `shouldBe` ["route_not_found", "cache_not_found"]
+      codeName SigningKeyMissing {cache = mycache} `shouldBe` "signing_key_missing"
+      map codeName [KeyConflict {existingOutPath = existing}, InvalidSignature] `shouldBe` ["key_conflict", "invalid_signature"]
       map codeName [UnknownField {location = body []}, UnknownParameter {location = InQuery "limit"}] `shouldBe` ["unknown_field", "unknown_parameter"]
-      codeName DeprecatedField {location = body [], replacement = "entries"} `shouldBe` "deprecated_field"
+      codeName SignatureIgnored {location = body [], keyName} `shouldBe` "signature_ignored"
       map (\problem -> codeName Violation {location = body [], problem, message = "M."}) [Malformed, Missing, Invalid, TooMany {limit = 2, actual = 3}, Conflict {conflictsWith = body []}]
         `shouldBe` ["malformed", "missing", "invalid", "too_many", "conflict"]
-      toJSON (toRawError DeprecatedField {location = body [Member "items", Index 0], replacement = "entries"})
-        `shouldBe` object ["code" .= ("deprecated_field" :: Text), "message" .= codeMessage DeprecatedField {location = body [], replacement = "entries"}, "location" .= object ["in" .= ("body" :: Text), "pointer" .= ("/items/0" :: Text)], "replacement" .= ("entries" :: Text)]
+      toJSON (toRawError KeyConflict {existingOutPath = existing})
+        `shouldBe` object ["code" .= ("key_conflict" :: Text), "message" .= codeMessage KeyConflict {existingOutPath = existing}, "existing_out_path" .= ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo" :: Text)]
+      toJSON (toRawError SignatureIgnored {location = body [Member "build_traces", Index 0], keyName})
+        `shouldBe` object ["code" .= ("signature_ignored" :: Text), "message" .= codeMessage SignatureIgnored {location = body [], keyName}, "location" .= object ["in" .= ("body" :: Text), "pointer" .= ("/build_traces/0" :: Text)], "key_name" .= ("mycache-1" :: Text)]
       toJSON (toRawError PayloadTooLarge {limitBytes = 10}) `shouldBe` object ["code" .= ("payload_too_large" :: Text), "message" .= ("The request body exceeds the limit of 10 bytes." :: Text), "limit_bytes" .= (10 :: Int)]
       toJSON (toRawError Violation {location = body [Member "a", Index 1], problem = Conflict {conflictsWith = body [Member "a", Index 0]}, message = "M."})
         `shouldBe` object ["code" .= ("conflict" :: Text), "message" .= ("M." :: Text), "location" .= object ["in" .= ("body" :: Text), "pointer" .= ("/a/1" :: Text)], "conflicts_with" .= object ["in" .= ("body" :: Text), "pointer" .= ("/a/0" :: Text)]]
@@ -212,23 +196,24 @@ spec = do
       withWrongField writeCache "required" (String "owner") `shouldSatisfy` either (const False) isUnknown
       withWrongField writeCache "resource" (object ["kind" .= ("team" :: Text), "name" .= ("x" :: Text)]) `shouldSatisfy` either (const False) isUnknown
       withWrongField CacheNotFound {cache = mycache} "cache" (Number 3) `shouldSatisfy` either (const False) isUnknown
-      withWrongField CacheLocked {cache = mycache} "cache" (Bool True) `shouldSatisfy` either (const False) isUnknown
+      withWrongField SigningKeyMissing {cache = mycache} "cache" (Bool True) `shouldSatisfy` either (const False) isUnknown
+      withWrongField KeyConflict {existingOutPath = existing} "existing_out_path" (String "/nix/store/x") `shouldSatisfy` either (const False) isUnknown
       withWrongField UnknownField {location = body []} "location" (String "/x") `shouldSatisfy` either (const False) isUnknown
-      withWrongField DeprecatedField {location = body [], replacement = "entries"} "replacement" (Number 1) `shouldSatisfy` either (const False) isUnknown
+      withWrongField SignatureIgnored {location = body [], keyName} "key_name" (String "a:b") `shouldSatisfy` either (const False) isUnknown
 
     it "keeps a code that it does not know, with its fields" $ do
-      (eitherDecode ("{\"type\":\"failed_precondition\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"cache_archived\",\"message\":\"M.\",\"archived_at\":\"2027-03-01T00:00:00Z\"}]}") :: Either [Char] (ErrorBody "failed_precondition" Void (Capped (OrUnknown TestPrecondition))))
+      (eitherDecode ("{\"type\":\"failed_precondition\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"cache_archived\",\"message\":\"M.\",\"archived_at\":\"2027-03-01T00:00:00Z\"}]}") :: Either [Char] (ErrorBody "failed_precondition" Void (Capped (OrUnknown PublishPrecondition))))
         `shouldBe` Right (ErrorBody requestId (single (Unknown RawError {code = "cache_archived", message = "M.", fields = Map.singleton "archived_at" (String "2027-03-01T00:00:00Z")})) mempty)
       -- An endpoint knows the common warnings and its own warnings, and no other warnings.
-      let deprecated = toJSON (toRawError DeprecatedField {location = body [], replacement = "entries"})
+      let ignored = toJSON (toRawError SignatureIgnored {location = body [], keyName})
           ignoredMember = toJSON (toRawError UnknownField {location = body [Member "dry_run"]})
-      parseEither parseJSON deprecated `shouldBe` Right (Known (Specific DeprecatedField {location = body [], replacement = "entries"}) :: OrUnknown (Warning TestWarning))
-      parseEither parseJSON ignoredMember `shouldBe` Right (Known (Common UnknownField {location = body [Member "dry_run"]}) :: OrUnknown (Warning TestWarning))
-      parseEither parseJSON deprecated `shouldBe` Right (Unknown (toRawError DeprecatedField {location = body [], replacement = "entries"}) :: OrUnknown (Warning Void))
+      parseEither parseJSON ignored `shouldBe` Right (Known (Specific SignatureIgnored {location = body [], keyName}) :: OrUnknown (Warning PublishWarning))
+      parseEither parseJSON ignoredMember `shouldBe` Right (Known (Common UnknownField {location = body [Member "dry_run"]}) :: OrUnknown (Warning PublishWarning))
+      parseEither parseJSON ignored `shouldBe` Right (Unknown (toRawError SignatureIgnored {location = body [], keyName}) :: OrUnknown (Warning Void))
       parseEither parseJSON ignoredMember `shouldBe` Right (Known (Common UnknownField {location = body [Member "dry_run"]}) :: OrUnknown (Warning Void))
 
     it "decodes a known code without its fields as unknown" $
-      (eitherDecode ("{\"type\":\"not_found\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"cache_not_found\",\"message\":\"M.\"}]}") :: Either [Char] (ErrorBody "not_found" Void (OrUnknown TestNotFound)))
+      (eitherDecode ("{\"type\":\"not_found\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"cache_not_found\",\"message\":\"M.\"}]}") :: Either [Char] (ErrorBody "not_found" Void (OrUnknown PublishNotFound)))
         `shouldBe` Right (ErrorBody requestId (Unknown RawError {code = "cache_not_found", message = "M.", fields = mempty}) mempty)
 
     it "decodes a violation with an unknown code, and a 413 without limit_bytes" $ do

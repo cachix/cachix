@@ -21,9 +21,6 @@ instance FromJSON Limit where
 batchV1 :: CapabilityName
 batchV1 = CapabilityName "batch-v1"
 
-exampleCap :: CapabilityName
-exampleCap = CapabilityName "example-v1"
-
 -- | A binary cache from a server that predates capabilities.
 legacyCache :: BSL.ByteString
 legacyCache = "{\"name\":\"mycache\",\"uri\":\"https://mycache.cachix.org\",\"isPublic\":true,\"publicSigningKeys\":[],\"githubUsername\":\"\",\"permission\":\"Read\",\"preferredCompressionMethod\":\"ZSTD\"}"
@@ -32,28 +29,28 @@ spec :: Spec
 spec = do
   describe "JSON" $ do
     it "decodes a capability without parameters" $
-      (hasCapability exampleCap <$> decodeCapabilities "{\"example-v1\":{}}") `shouldBe` Right True
+      (hasCapability publishBuildTraces <$> decodeCapabilities "{\"publish-build-traces\":{}}") `shouldBe` Right True
 
     it "treats a missing name as not offered" $
-      (hasCapability exampleCap <$> decodeCapabilities "{}") `shouldBe` Right False
+      (hasCapability publishBuildTraces <$> decodeCapabilities "{}") `shouldBe` Right False
 
     it "keeps names that it does not know" $
       (encode <$> decodeCapabilities "{\"future-v1\":{\"mode\":\"fast\"}}") `shouldBe` Right "{\"future-v1\":{\"mode\":\"fast\"}}"
 
     it "ignores a capability whose parameters are not an object, and keeps the others" $
       for_ ["true", "null", "[]"] $ \parameters ->
-        (capabilityNames <$> decodeCapabilities ("{\"future-v1\":" <> parameters <> ",\"example-v1\":{}}"))
-          `shouldBe` Right [exampleCap]
+        (capabilityNames <$> decodeCapabilities ("{\"future-v1\":" <> parameters <> ",\"publish-build-traces\":{}}"))
+          `shouldBe` Right [publishBuildTraces]
 
     it "offers nothing when the capabilities are not an object" $
-      for_ ["[\"example-v1\"]", "null", "true"] $ \capabilities ->
+      for_ ["[\"publish-build-traces\"]", "null", "true"] $ \capabilities ->
         decodeCapabilities capabilities `shouldBe` Right mempty
 
     it "encodes a flag as an empty object" $
-      encode (flag exampleCap) `shouldBe` "{\"example-v1\":{}}"
+      encode (flag publishBuildTraces) `shouldBe` "{\"publish-build-traces\":{}}"
 
   describe "capabilityParams" $ do
-    let decoded = either (const mempty) identity (decodeCapabilities "{\"batch-v1\":{\"limit\":256},\"example-v1\":{}}")
+    let decoded = either (const mempty) identity (decodeCapabilities "{\"batch-v1\":{\"limit\":256},\"publish-build-traces\":{}}")
 
     it "decodes the parameters" $
       capabilityParams batchV1 decoded `shouldBe` Just (Right (Limit 256))
@@ -62,7 +59,7 @@ spec = do
       (capabilityParams (CapabilityName "other-v1") decoded :: Maybe (Either Text Limit)) `shouldBe` Nothing
 
     it "is Left when the parameters do not parse" $
-      (capabilityParams exampleCap decoded :: Maybe (Either Text Limit)) `shouldSatisfy` maybe False isLeft
+      (capabilityParams publishBuildTraces decoded :: Maybe (Either Text Limit)) `shouldSatisfy` maybe False isLeft
 
   describe "BinaryCache" $ do
     it "decodes a cache without capabilities as offering nothing" $

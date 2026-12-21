@@ -1,19 +1,26 @@
-cabal-version:   2.2
-name:            cachix-api
-version:         1.15.0
-synopsis:        Servant HTTP API specification for https://cachix.org
-homepage:        https://github.com/cachix/cachix#readme
-bug-reports:     https://github.com/cachix/cachix/issues
-author:          Domen Kozar
-maintainer:      domen@cachix.org
-copyright:       2018 Domen Kozar
-category:        Nix
-license:         Apache-2.0
-license-file:    LICENSE
-build-type:      Simple
+cabal-version:      2.2
+name:               cachix-api
+version:            1.15.0
+synopsis:           Servant HTTP API specification for https://cachix.org
+homepage:           https://github.com/cachix/cachix#readme
+bug-reports:        https://github.com/cachix/cachix/issues
+author:             Domen Kozar
+maintainer:         domen@cachix.org
+copyright:          2018 Domen Kozar
+category:           Nix
+license:            Apache-2.0
+license-file:       LICENSE
+build-type:         Simple
 extra-doc-files:
   CHANGELOG.md
   README.md
+
+extra-source-files:
+  test/data/nix/README.md
+  test/data/nix/realisation/*.json
+  test/data/nix/realisation/*.txt
+  test/data/nix/signature-v2/*.json
+  test/data/nix/store-path/*.json
 
 source-repository head
   type:     git
@@ -74,12 +81,19 @@ library
     Cachix.API.Pins
     Cachix.API.Signing
     Cachix.API.V3
+    Cachix.API.V3.BuildTraces
+    Cachix.API.V3.BuildTraces.Codes
     Cachix.API.V3.CacheName
     Cachix.API.V3.Codes
     Cachix.API.V3.Json
     Cachix.API.V3.Response
     Cachix.API.WebSocket.Client
     Cachix.API.WebSocketSubprotocol
+    Cachix.Nix.API
+    Cachix.Nix.BuildTrace
+    Cachix.Nix.Nix32
+    Cachix.Nix.Signature
+    Cachix.Nix.StorePath
     Cachix.Types.BinaryCache
     Cachix.Types.ByteStringStreaming
     Cachix.Types.Capabilities
@@ -146,8 +160,13 @@ test-suite cachix-api-test
   type:               exitcode-stdio-1.0
   main-is:            Main.hs
   other-modules:
+    Cachix.API.V3.BuildTracesSpec
     Cachix.API.V3.ResponseSpec
     Cachix.API.WebSocket.ClientSpec
+    Cachix.Nix.BuildTraceSpec
+    Cachix.Nix.Nix32Spec
+    Cachix.Nix.SignatureSpec
+    Cachix.Nix.StorePathSpec
     Cachix.Types.CapabilitiesSpec
     Cachix.Types.DeploySpec
     Spec
@@ -158,6 +177,7 @@ test-suite cachix-api-test
     , bytestring
     , cachix-api
     , containers
+    , crypton
     , hspec
     , protolude
     , servant

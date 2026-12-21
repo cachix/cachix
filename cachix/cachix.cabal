@@ -73,6 +73,10 @@ library
   import:            defaults
   exposed-modules:
     Cachix.Client
+    Cachix.Client.BuildTrace
+    Cachix.Client.BuildTrace.ATerm
+    Cachix.Client.BuildTrace.Client
+    Cachix.Client.BuildTrace.Graph
     Cachix.Client.CNix
     Cachix.Client.Command
     Cachix.Client.Command.Cache
@@ -292,6 +296,7 @@ test-suite cachix-test
   ghc-options:        -optcxx-std=c++23
   pkgconfig-depends:  nix-store
   other-modules:
+    BuildTraceSpec
     ClientSpec
     CommandConfigSpec
     CommandListSpec
@@ -322,12 +327,14 @@ test-suite cachix-test
   build-depends:
     , aeson
     , async
+    , base64-bytestring
     , bytestring
     , cachix
     , cachix-api
     , containers
     , dhall
     , directory
+    , ed25519
     , extra
     , filepath
     , hercules-ci-cnix-store

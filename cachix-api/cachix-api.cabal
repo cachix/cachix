@@ -73,10 +73,16 @@ library
     Cachix.API.Error
     Cachix.API.Pins
     Cachix.API.Signing
+    Cachix.API.V3
+    Cachix.API.V3.CacheName
+    Cachix.API.V3.Codes
+    Cachix.API.V3.Json
+    Cachix.API.V3.Response
     Cachix.API.WebSocket.Client
     Cachix.API.WebSocketSubprotocol
     Cachix.Types.BinaryCache
     Cachix.Types.ByteStringStreaming
+    Cachix.Types.Capabilities
     Cachix.Types.ContentTypes
     Cachix.Types.Deploy
     Cachix.Types.Deployment
@@ -103,8 +109,10 @@ library
     , async
     , bytestring
     , conduit               >=1.3.0
+    , containers
     , deriving-aeson
     , exceptions
+    , generics-sop
     , http-media
     , jose
     , nix-narinfo
@@ -112,8 +120,9 @@ library
     , protolude
     , resourcet
     , safe-exceptions
-    , servant               >=0.14.1
+    , servant               >=0.20.3
     , servant-auth
+    , sop-core
     , stm-chans
     , swagger2
     , text
@@ -137,17 +146,23 @@ test-suite cachix-api-test
   type:               exitcode-stdio-1.0
   main-is:            Main.hs
   other-modules:
-    DeploySpec
+    Cachix.API.V3.ResponseSpec
+    Cachix.API.WebSocket.ClientSpec
+    Cachix.Types.CapabilitiesSpec
+    Cachix.Types.DeploySpec
     Spec
-    WebSocketClientSpec
 
   hs-source-dirs:     test
   build-depends:
     , aeson
     , bytestring
     , cachix-api
+    , containers
     , hspec
     , protolude
+    , servant
+    , sop-core
+    , uuid
     , websockets
 
   build-tool-depends: hspec-discover:hspec-discover

@@ -103,6 +103,7 @@ library
     Cachix.Client.Servant
     Cachix.Client.Terminal
     Cachix.Client.URI
+    Cachix.Client.V3
     Cachix.Client.Version
     Cachix.Client.WatchStore
     Cachix.Daemon
@@ -316,6 +317,7 @@ test-suite cachix-test
     StalledServer
     TerminalSpec
     URISpec
+    V3ClientSpec
 
   build-depends:
     , aeson

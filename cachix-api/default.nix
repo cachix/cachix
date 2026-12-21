@@ -17,8 +17,8 @@ mkDerivation {
     unordered-containers uuid websockets
   ];
   testHaskellDepends = [
-    aeson base bytestring containers hspec protolude servant sop-core
-    uuid websockets
+    aeson base bytestring containers crypton hspec protolude servant
+    sop-core uuid websockets
   ];
   testToolDepends = [ hspec-discover ];
   homepage = "https://github.com/cachix/cachix#readme";

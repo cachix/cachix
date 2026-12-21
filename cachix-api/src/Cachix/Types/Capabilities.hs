@@ -6,10 +6,12 @@
 -- The JSON is an object. Each key is the name of a capability, and each value is an
 -- object with its parameters. The object is empty if there are no parameters:
 --
--- > { "example-v1": {} }
+-- > { "publish-build-traces": {} }
 module Cachix.Types.Capabilities
   ( -- * Names
     CapabilityName (..),
+    publishBuildTraces,
+    buildTraceDependencies,
 
     -- * Capabilities
     Capabilities,
@@ -36,10 +38,19 @@ import qualified Data.OpenApi as OpenApi
 import qualified Data.Swagger as Swagger
 import Protolude hiding (toList)
 
--- | The name of a feature, such as @example-v1@.
+-- | The name of a feature, such as @publish-build-traces@.
 newtype CapabilityName = CapabilityName {renderCapabilityName :: Text}
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData, FromJSON, ToJSON, FromJSONKey, ToJSONKey)
+
+-- | The cache accepts build traces at @POST \/api\/v1\/cache\/{cache}\/build-traces@.
+publishBuildTraces :: CapabilityName
+publishBuildTraces = CapabilityName "publish-build-traces"
+
+-- | The cache accepts build trace dependency edges, missing-trace queries at
+-- @POST \/api\/v1\/cache\/{cache}\/build-traces\/missing@, and @buildTraceRoots@ on pin.
+buildTraceDependencies :: CapabilityName
+buildTraceDependencies = CapabilityName "build-trace-dependencies"
 
 -- | A set of capabilities with their parameters.
 newtype Capabilities = Capabilities (Map CapabilityName Object)

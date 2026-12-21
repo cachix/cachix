@@ -29,7 +29,8 @@ publicCache =
       permission = Admin,
       publicSigningKeys = ["name.cachix.org-1:pub"],
       githubUsername = "foobar",
-      preferredCompressionMethod = ZSTD
+      preferredCompressionMethod = ZSTD,
+      capabilities = mempty
     }
 
 -- | Config is only consulted for private caches (netrc credentials), which

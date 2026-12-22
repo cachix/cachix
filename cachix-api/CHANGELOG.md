@@ -8,8 +8,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 - Add the optional `cCa` content address field to `NarInfoCreate`.
-- Add build trace types and the `build-trace-v2` endpoint that serves a build trace to Nix.
-- Add the v3 HTTP API (`Cachix.API.V3`) with `POST /api/v3/caches/{cache}/build-traces`, announced by the capability `publish-build-traces`.
+- Add build trace types and the `build-trace-v2` `HEAD` and `GET` endpoints that serve a build trace to Nix.
+- Add the v3 HTTP API (`Cachix.API.V3`) mounted under `/api/v3-alpha` with `POST /api/v3-alpha/cache/{cache}/build-traces` and `POST /api/v3-alpha/cache/{cache}/build-traces/missing`, announced by the `publish-build-traces-alpha` and `build-trace-dependencies-alpha` capabilities.
+- Add optional `buildTraceRoots` to `PinCreate`.
+- Add RFC 9745/8594 deprecation header and capability deprecation helpers (`Cachix.API.Deprecation`).
 - Add `Cachix.Nix.Signature` with a type for Nix signatures. A signature can have any length, because only the public key determines the algorithm.
 - Add the optional `capabilities` field to `BinaryCache`.
 

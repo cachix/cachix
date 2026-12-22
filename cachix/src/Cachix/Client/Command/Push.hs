@@ -101,7 +101,7 @@ push env opts name cliPaths = do
         pushParams
         validPaths
     report <- publishTracesForChain env pushParams cacheInfo chain
-    reportBuildTraceOutcome env report
+    reportBuildTraceOutcome env True report
     case (length inputStorePaths, length pushedPaths, null (BuildTrace.rcTraces chain)) of
       (0, _, _) -> putErrText "Nothing to push."
       (_, 0, True) -> putErrText "Nothing to push - all store paths are already on Cachix."
@@ -114,7 +114,7 @@ publishTracesForPaths env pushParams cacheInfo paths =
     forM_ (BuildTrace.rcWarnings chain) $ \w ->
       putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
     report <- publishTracesForChain env pushParams cacheInfo chain
-    reportBuildTraceOutcome env report
+    reportBuildTraceOutcome env False report
 
 publishTracesForChain :: Env -> PushParams m r -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO BuildTrace.PublishOutcomeReport
 publishTracesForChain env pushParams cacheInfo chain = do
@@ -135,12 +135,14 @@ publishTracesForChain env pushParams cacheInfo chain = do
     (pciCapabilities cacheInfo)
     chain
 
-reportBuildTraceOutcome :: Env -> BuildTrace.PublishOutcomeReport -> IO ()
-reportBuildTraceOutcome env BuildTrace.PublishOutcomeReport {..} = do
+reportBuildTraceOutcome :: Env -> Bool -> BuildTrace.PublishOutcomeReport -> IO ()
+reportBuildTraceOutcome env failOnError BuildTrace.PublishOutcomeReport {..} = do
   forM_ porWarnings $ \w ->
     Deprecation.emitNotice (noticeTracker env) ("build-trace-warning:" <> w) ("build traces: " <> w)
   forM_ porErrors $ \err ->
-    putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> err
+    putErrText $ color Red $ "Error: failed to publish build traces: " <> err
+  when (failOnError && not (null porErrors)) $
+    exitWith (ExitFailure 3)
 
 pushStrategy :: Store -> Maybe Token -> PushOptions -> Text -> BinaryCache.CompressionMethod -> StorePath -> PushStrategy IO ()
 pushStrategy store authToken opts name compressionMethod storePath =

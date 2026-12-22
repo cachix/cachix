@@ -44,13 +44,14 @@
       # Keep in sync with the Stackage snapshot in cabal.project
       ghcVersion = "910";
 
-      # Try to use the same Nix version as cnix-store, if available.
+      # Build traces (build-trace-v2) require Nix >= 2.35 and
+      # hercules-ci-cnix-store >= 0.4.2.0.
       getNix =
         {
           pkgs,
-          haskellPackages ? pkgs.haskellPackages,
+          ...
         }:
-        haskellPackages.hercules-ci-cnix-store.nixPackage or pkgs.nix;
+        pkgs.nixVersions.nix_2_35;
 
       customHaskellPackages =
         {
@@ -59,11 +60,28 @@
         }@args:
         let
           hlib = pkgs.haskell.lib;
+          nixPkg = getNix args;
+          hercules-ci-cnix-store =
+            (
+              if pkgs.lib.versionAtLeast (haskellPackages.hercules-ci-cnix-store.version or "0") "0.4.2.0" then
+                haskellPackages.hercules-ci-cnix-store
+              else
+                hlib.overrideCabal haskellPackages.hercules-ci-cnix-store (old: {
+                  version = "0.4.2.0";
+                  src = pkgs.fetchzip {
+                    url = "https://hackage.haskell.org/package/hercules-ci-cnix-store-0.4.2.0/hercules-ci-cnix-store-0.4.2.0.tar.gz";
+                    hash = "sha256-qIHQBEE+nBxB6PSkflEt7RX+2C21J3cVOPemneOH/Co=";
+                  };
+                })
+            ).override
+              {
+                nix = nixPkg;
+              };
           cachix-api = haskellPackages.callPackage ./cachix-api { };
           cachix =
             hlib.overrideCabal
               (haskellPackages.callPackage ./cachix {
-                inherit cachix-api;
+                inherit cachix-api hercules-ci-cnix-store;
                 hnix-store-core = haskellPackages.hnix-store-core_0_8_0_0 or haskellPackages.hnix-store-core;
                 hnix-store-nar = haskellPackages.callPackage ./nix/hnix-store-nar.nix {
                   src = pkgs.fetchzip {
@@ -71,7 +89,7 @@
                     hash = "sha256-0l2YghkU4H/A8ujcpIpF7Qxx9rr455NIyp2edDc2crk=";
                   };
                 };
-                nix = getNix args;
+                nix = nixPkg;
               })
               # Apply a fix for a bug in GHC 9.10.3 that fails to load libraries using weak references on macOS 26.
               # https://github.com/NixOS/nixpkgs/pull/469906

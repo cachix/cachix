@@ -4,8 +4,10 @@ module Cachix.Daemon.PushManager.PushJob
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Daemon.Protocol qualified as Protocol
 import Cachix.Daemon.Types.PushManager as Types
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Protolude
@@ -21,7 +23,9 @@ new pushRequest = do
         pushStatus = Queued,
         pushQueue = mempty,
         pushResult = mempty,
-        pushStats = newStats timestamp
+        pushStats = newStats timestamp,
+        pushBuildTraceChain = Nothing,
+        pushTracesPending = False
       }
 
 newStats :: UTCTime -> JobStats
@@ -73,6 +77,23 @@ queue PushJob {pushQueue} = pushQueue
 
 result :: PushJob -> PushResult
 result PushJob {pushResult} = pushResult
+
+setBuildTraceChain :: BuildTrace.ResolvedChain -> PushJob -> PushJob
+setBuildTraceChain chain pushJob =
+  let hasWork = not (Map.null (BuildTrace.rcTraces chain)) || not (Map.null (BuildTrace.rcDependencies chain))
+   in pushJob
+        { pushBuildTraceChain = if hasWork then Just chain else Nothing,
+          pushTracesPending = hasWork
+        }
+
+markBuildTracesDone :: PushJob -> PushJob
+markBuildTracesDone pushJob =
+  pushJob
+    { pushTracesPending = False
+    }
+
+hasPendingTraces :: PushJob -> Bool
+hasPendingTraces PushJob {pushTracesPending} = pushTracesPending
 
 hasQueuedPaths :: PushJob -> Bool
 hasQueuedPaths = not . Set.null . queue

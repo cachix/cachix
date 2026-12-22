@@ -16,6 +16,8 @@ module Cachix.Daemon.Types.PushManager
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
+import Cachix.Client.Deprecation (NoticeTracker)
 import Cachix.Client.Push (PushParams)
 import Cachix.Daemon.Log qualified as Log
 import Cachix.Daemon.NarinfoQuery (NarinfoQueryManager)
@@ -25,6 +27,7 @@ import Cachix.Daemon.ShutdownLatch (ShutdownLatch)
 import Cachix.Daemon.Types.Log (Logger)
 import Cachix.Daemon.Types.PushEvent (PushEvent (..))
 import Cachix.Daemon.Types.TaskQueue (TaskQueue)
+import Cachix.Types.BinaryCache qualified as BinaryCache
 import Control.Concurrent.STM.TVar
 import Control.Monad.Catch
 import Control.Monad.IO.Unlift (MonadUnliftIO)
@@ -40,14 +43,16 @@ data Task
   = QueryMissingPaths Protocol.PushRequestId
   | HandleMissingPathsResponse Protocol.PushRequestId (Either Text NarinfoQuery.NarinfoResponse)
   | PushPath FilePath
+  | PublishBuildTraces Protocol.PushRequestId
   deriving stock (Eq)
 
 -- | Ord instance that only compares constructors for priority
--- PushPath > HandleMissingPathsResponse > QueryMissingPaths
+-- PublishBuildTraces > PushPath > HandleMissingPathsResponse > QueryMissingPaths
 instance Ord Task where
   compare = comparing taskPriority
     where
       taskPriority :: Task -> Int
+      taskPriority (PublishBuildTraces _) = 4
       taskPriority (PushPath _) = 3
       taskPriority (HandleMissingPathsResponse _ _) = 2
       taskPriority (QueryMissingPaths _) = 1
@@ -61,6 +66,9 @@ type StorePathIndex = TVar (HashMap FilePath (Seq.Seq Protocol.PushRequestId))
 -- If we do, then we can we get stop/resume for free.
 data PushManagerEnv = PushManagerEnv
   { pmPushParams :: PushParams PushManager (),
+    pmBinaryCache :: BinaryCache.BinaryCache,
+    pmDomain :: Text,
+    pmNoticeTracker :: NoticeTracker,
     -- | A store of push jobs indexed by a PushRequestId.
     pmPushJobs :: PushJobStore,
     -- | A mapping of store paths to push requests.
@@ -134,7 +142,11 @@ data PushJob = PushJob
     -- | Track whether paths were pushed, skipped, or failed to push.
     pushResult :: PushResult,
     -- | Timing stats for the push job.
-    pushStats :: JobStats
+    pushStats :: JobStats,
+    -- | Resolved build traces and dependencies to publish after NAR uploads complete.
+    pushBuildTraceChain :: Maybe BuildTrace.ResolvedChain,
+    -- | Whether this job still needs to publish its resolved build traces before completing.
+    pushTracesPending :: Bool
   }
   deriving stock (Eq, Show)
 

@@ -49,8 +49,10 @@ module Cachix.Daemon.PushManager
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.CNix (formatStorePathError, logStorePathWarning, resolveStorePaths)
 import Cachix.Client.Command.Push hiding (pushStrategy)
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.OptionsParser as Client.OptionsParser
   ( PushOptions (..),
   )
@@ -65,6 +67,7 @@ import Cachix.Daemon.Types.Log (Logger)
 import Cachix.Daemon.Types.PushEvent (PushEvent (..), PushEventMessage (..), newPushRetryStatus)
 import Cachix.Daemon.Types.PushManager
 import Cachix.Types.BinaryCache qualified as BinaryCache
+import Cachix.Types.Capabilities qualified as Capabilities
 import Conduit qualified as C
 import Control.Concurrent.Async qualified as Async
 import Control.Concurrent.MVar qualified as MVar
@@ -76,6 +79,7 @@ import Control.Retry (RetryStatus, rsIterNumber)
 import Data.ByteString qualified as BS
 import Data.HashMap.Strict qualified as HashMap
 import Data.IORef
+import Data.List (partition)
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -91,8 +95,18 @@ import Servant.Auth.Client
 import Servant.Conduit ()
 import UnliftIO.QSem qualified as QSem
 
-newPushManagerEnv :: (MonadIO m) => PushOptions -> NarinfoQuery.NarinfoQueryOptions -> PushParams PushManager () -> OnPushEvent -> Logger -> m PushManagerEnv
-newPushManagerEnv pushOptions batchOptions pmPushParams onPushEvent pmLogger = liftIO $ do
+newPushManagerEnv ::
+  (MonadIO m) =>
+  PushOptions ->
+  NarinfoQuery.NarinfoQueryOptions ->
+  PushParams PushManager () ->
+  BinaryCache.BinaryCache ->
+  Text ->
+  Deprecation.NoticeTracker ->
+  OnPushEvent ->
+  Logger ->
+  m PushManagerEnv
+newPushManagerEnv pushOptions batchOptions pmPushParams pmBinaryCache pmDomain pmNoticeTracker onPushEvent pmLogger = liftIO $ do
   pmPushJobs <- newTVarIO mempty
   pmPendingJobCount <- newTVarIO 0
   pmFailedJobCount <- newTVarIO 0
@@ -261,7 +275,10 @@ applyPushJobUpdates pushIds update = do
       | Set.null (PushJob.pushQueue job) =
           if PushJob.hasFailedPaths job
             then PushJob.fail ts job
-            else PushJob.complete ts job
+            else
+              if PushJob.hasPendingTraces job
+                then job
+                else PushJob.complete ts job
       | otherwise = job
 
 failPushJob :: Protocol.PushRequestId -> Text -> PushManager ()
@@ -294,10 +311,12 @@ failPushJobs pushIds reason = withJobLock $ do
 
   pure failedJobs
   where
-    -- A job that fails before closure resolution has an empty queue; fall
-    -- back to the requested paths so subscribers still see the failure.
+    -- A job that fails before closure resolution (or during build-trace
+    -- publishing after its NAR queue is empty) has an empty queue; fall back to
+    -- the requested paths so subscribers still see the failure.
     unpushedPaths job
-      | isNothing (PushJob.startedAt job) = Set.fromList $ Protocol.storePaths (pushRequest job)
+      | isNothing (PushJob.startedAt job) || Set.null (PushJob.pushQueue job) =
+          Set.fromList $ Protocol.storePaths (pushRequest job)
       | otherwise = PushJob.pushQueue job
 
 pendingJobCount :: PushManager Int
@@ -365,6 +384,8 @@ resolvePushJob pushId closure = withJobLock $ do
     forM_ skippedPaths $ \path ->
       sendStorePathEventAt ts [pushId] (PushStorePathSkipped path)
     queueStorePaths pushId $ Set.toList (PushJob.rcMissingPaths closure)
+    when (not (PushJob.isProcessed pushJob) && Set.null (PushJob.pushQueue pushJob) && PushJob.hasPendingTraces pushJob) $
+      queueBuildTraces pushId
     when (PushJob.isProcessed pushJob) $
       pushFinished pushJob
   where
@@ -394,6 +415,13 @@ handleTask task = do
       runHandleMissingPathsResponseTask pushParams pushId batchResponse
     PushPath filePath ->
       runPushPathTask pushParams filePath
+    PublishBuildTraces pushId ->
+      runPublishBuildTracesTask pushParams pushId
+
+queueBuildTraces :: Protocol.PushRequestId -> PushManager ()
+queueBuildTraces pushId = do
+  queue <- asks pmTaskQueue
+  liftIO $ atomically $ writeTask queue (PublishBuildTraces pushId)
 
 runQueryMissingPathsTask :: PushParams PushManager () -> Protocol.PushRequestId -> PushManager ()
 runQueryMissingPathsTask pushParams pushId =
@@ -412,11 +440,36 @@ runQueryMissingPathsTask pushParams pushId =
       Katip.logLocM Katip.DebugS $ Katip.ls $ "Resolving closure for push job " <> (show pushId :: Text)
 
       withPushJob pushId $ \pushJob -> do
+        bc <- asks pmBinaryCache
         let sps = Protocol.storePaths (pushRequest pushJob)
             store = pushParamsStore pushParams
+            caps = BinaryCache.capabilities bc
+            supportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces caps
+            (drvPaths, nonDrvPaths) = partition (".drv" `isSuffixOf`) sps
+
+        chain <-
+          if supportsTraces
+            then liftIO $ BuildTrace.resolveChain store sps
+            else pure BuildTrace.emptyResolvedChain
+
+        for_ (BuildTrace.rcWarnings chain) $ \w ->
+          Katip.logLocM Katip.WarningS $ Katip.ls $ BuildTrace.renderResolveWarning w
+
+        when supportsTraces $
+          void $
+            withJobLock $ do
+              pmPushJobs <- asks pmPushJobs
+              liftIO $ atomically $ modifyTVar' pmPushJobs $ HashMap.adjust (PushJob.setBuildTraceChain chain) pushId
+
+        -- When the server supports build traces, upload only runtime output
+        -- store paths (resolved outputs from .drv inputs plus explicit non-.drv
+        -- inputs) instead of uploading .drv NARs.
+        let targetOutputPaths
+              | supportsTraces = ordNub (nonDrvPaths <> if null drvPaths then [] else BuildTrace.rcOutputPaths chain)
+              | otherwise = sps
 
         -- Resolve paths and track which ones are invalid
-        (errors, validPaths) <- liftIO $ resolveStorePaths store sps
+        (errors, validPaths) <- liftIO $ resolveStorePaths store targetOutputPaths
 
         -- Log warnings for invalid paths
         liftIO $ for_ errors $ uncurry logStorePathWarning
@@ -428,9 +481,65 @@ runQueryMissingPathsTask pushParams pushId =
 
         paths <- computeClosure store validPaths
 
-        -- Use async batch manager for narinfo queries (non-blocking)
-        batchManager <- asks pmNarinfoQueryManager
-        NarinfoQuery.submitRequest batchManager pushId paths
+        if null paths
+          then resolvePushJob pushId (PushJob.ResolvedClosure Set.empty Set.empty)
+          else do
+            -- Use async batch manager for narinfo queries (non-blocking)
+            batchManager <- asks pmNarinfoQueryManager
+            NarinfoQuery.submitRequest batchManager pushId paths
+
+runPublishBuildTracesTask :: PushParams PushManager () -> Protocol.PushRequestId -> PushManager ()
+runPublishBuildTracesTask pushParams pushId =
+  publishJobTraces `withException` failTraces
+  where
+    failTraces :: SomeException -> PushManager ()
+    failTraces err = do
+      let reason = "Failed to publish build traces: " <> toS (displayException err)
+      Katip.katipAddContext (Katip.sl "error" (displayException err)) $
+        Katip.logLocM Katip.ErrorS $
+          Katip.ls $
+            "Failed to publish build traces for push job " <> (show pushId :: Text)
+      failPushJob pushId reason
+
+    publishJobTraces =
+      withPushJob pushId $ \pushJob ->
+        when (not (PushJob.isProcessed pushJob) && PushJob.hasPendingTraces pushJob) $
+          case pushBuildTraceChain pushJob of
+            Nothing -> completeTraces
+            Just chain -> do
+              bc <- asks pmBinaryCache
+              domain <- asks pmDomain
+              tracker <- asks pmNoticeTracker
+              let token = case pushParamsSecret pushParams of
+                    PushToken t -> t
+                    PushSigningKey t _ -> t
+                  mSigningKey = case pushParamsSecret pushParams of
+                    PushToken _ -> Nothing
+                    PushSigningKey _ sk -> Just sk
+              report <-
+                liftIO $
+                  BuildTrace.publishResolvedChain
+                    (pushParamsClientEnv pushParams)
+                    token
+                    (pushParamsName pushParams)
+                    domain
+                    (BinaryCache.publicSigningKeys bc)
+                    mSigningKey
+                    (BinaryCache.capabilities bc)
+                    chain
+              for_ (BuildTrace.porWarnings report) $ \w -> do
+                Katip.logLocM Katip.WarningS $ Katip.ls ("build traces: " <> w)
+                liftIO $ Deprecation.emitNotice tracker ("build-trace-warning:" <> w) ("build traces: " <> w)
+              case BuildTrace.porErrors report of
+                [] -> completeTraces
+                errs -> do
+                  let reason = "Failed to publish build traces: " <> T.intercalate "; " errs
+                  Katip.logLocM Katip.ErrorS $ Katip.ls reason
+                  failPushJob pushId reason
+
+    completeTraces = withJobLock $ do
+      updatedJobs <- applyPushJobUpdates [pushId] (\_ -> PushJob.markBuildTracesDone)
+      for_ (filter PushJob.isProcessed updatedJobs) pushFinished
 
 runHandleMissingPathsResponseTask :: PushParams PushManager () -> Protocol.PushRequestId -> NarinfoQuery.NarinfoResponse -> PushManager ()
 runHandleMissingPathsResponseTask pushParams pushId batchResponse =
@@ -633,6 +742,9 @@ finishStorePath storePath markStorePath msg = withJobLock $ do
   pushIds <- lookupStorePathIndex storePath
   updatedJobs <- applyPushJobUpdates pushIds (\_ -> markStorePath storePath)
   sendStorePathEvent (map PushJob.pushId updatedJobs) msg
+  for_ updatedJobs $ \job ->
+    when (not (PushJob.isProcessed job) && Set.null (PushJob.pushQueue job) && PushJob.hasPendingTraces job) $
+      queueBuildTraces (PushJob.pushId job)
   for_ (filter PushJob.isProcessed updatedJobs) pushFinished
   removeStorePath storePath
 

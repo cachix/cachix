@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Publish content-addressed derivation build traces (`build-trace-v2`) and 1-hop dependency edges via the `/api/v3-alpha` API when supported by the server (`publish-build-traces-alpha` and `build-trace-dependencies-alpha` capabilities), across `cachix push`, `cachix daemon`, `cachix watch-exec`, `cachix watch-store`, and `cachix pin` (`buildTraceRoots`).
+- Surface deduplicated API deprecation and sunset notices from RFC 9745/8594 headers, V3 response warnings, and capability metadata.
+
 ### Changed
 
+- Build and link `cachix` against Nix 2.35 or newer (`nix-store >= 2.35`, `hercules-ci-cnix-store >= 0.4.2.0`) for native `build-trace-v2` store queries.
+- Publishing build traces requires an auth token (`CACHIX_AUTH_TOKEN` or `cachix authtoken`), including for self-signed caches.
 - client: require Nix 2.4 or newer, for both `cachix use` and `cachix remove`. Pre-release builds of exactly 2.4 (nixUnstable snapshots from 2019 to 2021) count as older than 2.4 and are rejected.
 - `cachix use` now writes caches to a dedicated `cachix.conf` fragment, pulled into `nix.conf` with `!include`, so cachix manages only its own file and no longer rewrites your Nix settings. Caches use `extra-substituters` / `extra-trusted-public-keys`, and inline settings written by older versions are migrated into the fragment (with a notice listing the migrated values).
 - `cachix use --output-directory` keeps writing a self-contained `nix.conf`, with no fragment involved, so shipping that single file keeps working

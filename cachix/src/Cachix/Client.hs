@@ -3,6 +3,7 @@ module Cachix.Client
   )
 where
 
+import Cachix.Client.CNix qualified as Client.CNix
 import Cachix.Client.Command qualified as Command
 import Cachix.Client.Config qualified as Config
 import Cachix.Client.Env (cachixoptions, mkEnv)
@@ -92,6 +93,13 @@ initNixStore = do
 
   -- Initialize the Nix library
   CNix.init
+  -- Prefer nix-daemon over direct LocalStore when running as root on multi-user
+  -- NixOS/Linux (avoids Nix >= 2.35's private mount namespace requirement and
+  -- keeps daemon protocol compatibility across Nix versions).
+  Client.CNix.preferDaemonStoreIfAvailable
+  -- Enable ca-derivations before opening any Store so LocalStore prepares its
+  -- Realisations SQLite statements for build-trace queries.
+  Client.CNix.enableBuildTraceFeature
 
   -- darwin: restore the signal mask modified by Nix
   -- https://github.com/cachix/cachix/issues/501

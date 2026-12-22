@@ -15,12 +15,14 @@ import Cachix.API qualified as API
 import Cachix.Client.Command.Push qualified as Command.Push
 import Cachix.Client.Config qualified as Config
 import Cachix.Client.Config.Orphans ()
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env as Env
 import Cachix.Client.OptionsParser (DaemonOptions, PushOptions, daemonNarinfoQueryOptions)
 import Cachix.Client.OptionsParser qualified as Options
 import Cachix.Client.Push
 import Cachix.Client.Retry (retryClientM)
 import Cachix.Client.Servant (cachixClient)
+import Cachix.Client.URI (getBaseUrl)
 import Cachix.Daemon.EventLoop qualified as EventLoop
 import Cachix.Daemon.Listen as Listen
 import Cachix.Daemon.Log qualified as Log
@@ -35,6 +37,7 @@ import Cachix.Daemon.Types.SocketStore (SocketId)
 import Cachix.Daemon.Worker qualified as Worker
 import Cachix.Types.BinaryCache (BinaryCacheName)
 import Cachix.Types.BinaryCache qualified as BinaryCache
+import Cachix.Types.Capabilities qualified as Capabilities
 import Control.Concurrent.STM.TMChan
 import Control.Exception.Safe (catchAny, tryAny)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -45,6 +48,7 @@ import Katip qualified
 import Network.Socket qualified as Socket
 import Network.Socket.ByteString qualified as Socket.BS
 import Protolude hiding (bracket)
+import Servant.Client.Streaming (baseUrlHost)
 import System.Environment (lookupEnv)
 import System.IO.Error (isResourceVanishedError)
 import System.Posix.Process (getProcessID)
@@ -89,6 +93,10 @@ new daemonEnv nixStore daemonOptions daemonLogger daemonPushOptions daemonCacheN
   daemonPushSecret <- Command.Push.getPushSecretRequired (config daemonEnv) daemonCacheName
   let authToken = getAuthTokenFromPushSecret daemonPushSecret
   daemonBinaryCache <- Push.getBinaryCache daemonLogger daemonEnv authToken daemonCacheName
+  Deprecation.emitCapabilityDeprecations
+    (noticeTracker daemonEnv)
+    [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
+    (BinaryCache.capabilities daemonBinaryCache)
 
   daemonSubscriptionManagerThread <- newEmptyMVar
   daemonSubscriptionManager <- Subscription.newSubscriptionManager
@@ -99,7 +107,17 @@ new daemonEnv nixStore daemonOptions daemonLogger daemonPushOptions daemonCacheN
           _ -> return ()
 
   let pushParams = Push.newPushParams nixStore (clientenv daemonEnv) daemonBinaryCache daemonPushSecret daemonPushOptions
-  daemonPushManager <- PushManager.newPushManagerEnv daemonPushOptions (daemonNarinfoQueryOptions daemonOptions) pushParams onPushEvent daemonLogger
+      domain = toS (baseUrlHost (getBaseUrl (effectiveHost daemonEnv)))
+  daemonPushManager <-
+    PushManager.newPushManagerEnv
+      daemonPushOptions
+      (daemonNarinfoQueryOptions daemonOptions)
+      pushParams
+      daemonBinaryCache
+      domain
+      (noticeTracker daemonEnv)
+      onPushEvent
+      daemonLogger
 
   daemonWorkerThreads <- newEmptyMVar
 

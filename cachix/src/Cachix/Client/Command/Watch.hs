@@ -6,10 +6,8 @@ module Cachix.Client.Command.Watch
   )
 where
 
-import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.Command.Push
 import Cachix.Client.Config qualified as Config
-import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env (Env (..))
 import Cachix.Client.InstallationMode qualified as InstallationMode
 import Cachix.Client.OptionsParser
@@ -26,6 +24,8 @@ import Cachix.Daemon.Log qualified as Daemon.Log
 import Cachix.Daemon.NarinfoQuery (NarinfoQueryOptions)
 import Cachix.Daemon.PostBuildHook qualified as Daemon.PostBuildHook
 import Cachix.Daemon.Progress qualified as Daemon.Progress
+import Cachix.Daemon.Protocol qualified as Protocol
+import Cachix.Daemon.PushManager qualified as PushManager
 import Cachix.Daemon.Types
 import Cachix.Daemon.Types.Daemon qualified as Daemon.Types
 import Cachix.Types.BinaryCache (BinaryCacheName)
@@ -37,7 +37,7 @@ import Control.Exception.Safe (catchAny)
 import Data.Conduit.Combinators qualified as C
 import Data.Conduit.TMChan qualified as C
 import Data.Generics.Labels ()
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Set qualified as Set
 import Data.Text.IO (hGetLine)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -111,48 +111,43 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
           daemon <- Daemon.new env store daemonOptions registeredLogger pushOpts cacheName
           observedDrvsRef <- newIORef (Set.empty :: Set FilePath)
 
-          exitCode' <- bracket (startDaemonThread daemon) (shutdownDaemonThread daemon logHandle) $ \_ ->
-            withDrvWatcher store observedDrvsRef $ do
-              processEnv <- getEnvironment
-              let newProcessEnv = Daemon.PostBuildHook.modifyEnv (Daemon.PostBuildHook.envVar hookEnv) processEnv
-              let process =
-                    (System.Process.proc (toS cmd) (toS <$> args))
-                      { System.Process.std_out = System.Process.Inherit,
-                        System.Process.env = Just newProcessEnv,
-                        System.Process.delegate_ctlc = True
+          daemonExitRef <- newIORef ExitSuccess
+
+          exitCode' <- bracket (startDaemonThread daemon) (shutdownDaemonThread daemon logHandle daemonExitRef) $ \_ -> do
+            cmdExit <-
+              withDrvWatcher store observedDrvsRef $ do
+                processEnv <- getEnvironment
+                let newProcessEnv = Daemon.PostBuildHook.modifyEnv (Daemon.PostBuildHook.envVar hookEnv) processEnv
+                let process =
+                      (System.Process.proc (toS cmd) (toS <$> args))
+                        { System.Process.std_out = System.Process.Inherit,
+                          System.Process.env = Just newProcessEnv,
+                          System.Process.delegate_ctlc = True
+                        }
+                System.Process.withCreateProcess process $ \_ _ _ processHandle ->
+                  System.Process.waitForProcess processHandle
+
+            -- Queue observed .drv files into the daemon before shutdown so
+            -- early-cutoff derivations (which never trigger post-build-hook)
+            -- still publish their build traces and dependency edges through the
+            -- same PushManager error/drain pipeline.
+            observedDrvs <- Set.toAscList <$> readIORef observedDrvsRef
+            let bc = Daemon.Types.daemonBinaryCache daemon
+            when (Capabilities.hasCapability Capabilities.publishBuildTraces (BinaryCache.capabilities bc) && not (null observedDrvs)) $
+              void $
+                PushManager.runPushManager (Daemon.Types.daemonPushManager daemon) $
+                  PushManager.addPushJobFromRequest
+                    Protocol.PushRequest
+                      { Protocol.storePaths = observedDrvs,
+                        Protocol.subscribeToUpdates = False
                       }
-              System.Process.withCreateProcess process $ \_ _ _ processHandle ->
-                System.Process.waitForProcess processHandle
 
-          -- Publish build traces and early-cutoff dependency edges for all
-          -- .drv files observed in the Nix store during the command execution.
-          observedDrvs <- Set.toAscList <$> readIORef observedDrvsRef
-          let bc = Daemon.Types.daemonBinaryCache daemon
-              cacheInfo =
-                PushCacheInfo
-                  { pciCapabilities = BinaryCache.capabilities bc,
-                    pciPublicSigningKeys = BinaryCache.publicSigningKeys bc
-                  }
-              pushParams = pmPushParams (Daemon.Types.daemonPushManager daemon)
-          Deprecation.emitCapabilityDeprecations
-            (noticeTracker env)
-            [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
-            (pciCapabilities cacheInfo)
-          when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo) && not (null observedDrvs)) $
-            ( do
-                chain <- BuildTrace.resolveChain store observedDrvs
-                forM_ (BuildTrace.rcWarnings chain) $ \w ->
-                  putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
-                report <- publishTracesForChain env pushParams cacheInfo chain
-                forM_ (BuildTrace.porWarnings report) $ \w ->
-                  Deprecation.emitNotice (noticeTracker env) ("build-trace-warning:" <> w) ("build traces: " <> w)
-                forM_ (BuildTrace.porErrors report) $ \err ->
-                  putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> err
-            )
-              `catchAny` \err ->
-                putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> toS (displayException err)
+            pure cmdExit
 
-          pure exitCode'
+          daemonExit <- readIORef daemonExitRef
+          pure $ case exitCode' of
+            ExitFailure _ -> exitCode'
+            ExitSuccess -> daemonExit
 
         exitWith exitCode
   where
@@ -175,14 +170,16 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
       daemonChan <- Daemon.subscribeAll daemon
       return (daemonThread, daemonChan)
 
-    shutdownDaemonThread daemon logHandle (daemonThread, daemonChan) = do
+    shutdownDaemonThread daemon logHandle daemonExitRef (daemonThread, daemonChan) = do
       -- TODO: process and fold events into a state during command execution
       daemonRes <- Async.withAsync (postWatchExec daemonChan) $ \_ -> do
         Daemon.stopIO daemon
         Async.wait daemonThread
 
+      let code = toExitCode daemonRes
+      writeIORef daemonExitRef code
       -- Print the daemon log in case there was an internal error
-      case toExitCode daemonRes of
+      case code of
         ExitFailure _ -> printLog logHandle
         ExitSuccess -> return ()
 

@@ -77,6 +77,7 @@ library
     Cachix.API
     Cachix.API.Deploy.V1
     Cachix.API.Deploy.V2
+    Cachix.API.Deprecation
     Cachix.API.Error
     Cachix.API.Pins
     Cachix.API.Signing
@@ -160,6 +161,7 @@ test-suite cachix-api-test
   type:               exitcode-stdio-1.0
   main-is:            Main.hs
   other-modules:
+    Cachix.API.DeprecationSpec
     Cachix.API.V3.BuildTracesSpec
     Cachix.API.V3.ResponseSpec
     Cachix.API.WebSocket.ClientSpec
@@ -182,6 +184,7 @@ test-suite cachix-api-test
     , protolude
     , servant
     , sop-core
+    , time
     , uuid
     , websockets
 

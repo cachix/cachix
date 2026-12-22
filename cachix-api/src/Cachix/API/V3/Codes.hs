@@ -89,6 +89,8 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Parser, parseMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
+import Data.Time.Clock (UTCTime)
+import Data.Time.Format (defaultTimeLocale, formatTime)
 import GHC.Generics (C, D, S, from, to)
 import Numeric.Natural (Natural)
 import Protolude hiding (Location, from, to)
@@ -450,6 +452,12 @@ data CommonWarning
     UnknownField {location :: Location}
   | -- | The request has a parameter that the server does not know.
     UnknownParameter {location :: Location}
+  | -- | The endpoint is deprecated and scheduled for removal.
+    EndpointDeprecated
+      { sunset :: Maybe UTCTime,
+        replacement :: Maybe Text,
+        docsUrl :: Maybe Text
+      }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
 
@@ -457,6 +465,12 @@ instance Code CommonWarning where
   codeMessage = \case
     UnknownField {location} -> "Unknown field '" <> locationName location <> "' was ignored."
     UnknownParameter {location} -> "Unknown parameter '" <> locationName location <> "' was ignored."
+    EndpointDeprecated {sunset, replacement, docsUrl} ->
+      "This endpoint is deprecated"
+        <> maybe "" (\t -> " and will be removed on " <> Text.pack (formatTime defaultTimeLocale "%Y-%m-%d" t)) sunset
+        <> "."
+        <> maybe "" (\r -> " Use " <> r <> " instead.") replacement
+        <> maybe "" (\u -> " See " <> u <> ".") docsUrl
 
 -- | A warning from an endpoint: either a warning that every endpoint can give, or
 -- one that only this endpoint gives. @w@ is the type of the second kind. Use

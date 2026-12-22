@@ -20,6 +20,8 @@ import Data.Aeson.Types (parseEither, parseJSON)
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.Map.Strict as Map
 import Data.SOP (NS (..))
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
 import qualified Data.UUID as UUID
 import Protolude hiding (Location)
 import Servant.API.MultiVerb (AsUnion (..))
@@ -149,6 +151,8 @@ spec = do
       Known InvalidSignature `roundTrips` []
       Known UnknownField {location = body [Member "dry_run"]} `roundTrips` ["location"]
       Known UnknownParameter {location = InQuery "limit"} `roundTrips` ["location"]
+      Known EndpointDeprecated {sunset = Just (UTCTime (fromGregorian 2026 9 1) 0), replacement = Just "/api/v3/", docsUrl = Just "https://docs.cachix.org"} `roundTrips` ["sunset", "replacement", "docs_url"]
+      Known EndpointDeprecated {sunset = Nothing, replacement = Nothing, docsUrl = Nothing} `roundTrips` []
       Known SignatureIgnored {location = body [Member "build_traces", Index 0], keyName} `roundTrips` ["location", "key_name"]
       (Known (Common UnknownField {location = body [Member "dry_run"]}) :: OrUnknown (Warning PublishWarning)) `roundTrips` ["location"]
       (Known (Specific SignatureIgnored {location = body [], keyName}) :: OrUnknown (Warning PublishWarning)) `roundTrips` ["location", "key_name"]

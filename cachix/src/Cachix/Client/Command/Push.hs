@@ -19,6 +19,7 @@ import Cachix.API qualified as API
 import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.CNix (logStorePathWarning, resolveStorePaths)
 import Cachix.Client.Config qualified as Config
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env (Env (..), effectiveHost)
 import Cachix.Client.Exception (CachixException (..))
 import Cachix.Client.HumanSize (humanSize)
@@ -100,7 +101,7 @@ push env opts name cliPaths = do
         pushParams
         validPaths
     report <- publishTracesForChain env pushParams cacheInfo chain
-    reportBuildTraceOutcome report
+    reportBuildTraceOutcome env report
     case (length inputStorePaths, length pushedPaths, null (BuildTrace.rcTraces chain)) of
       (0, _, _) -> putErrText "Nothing to push."
       (_, 0, True) -> putErrText "Nothing to push - all store paths are already on Cachix."
@@ -113,7 +114,7 @@ publishTracesForPaths env pushParams cacheInfo paths =
     forM_ (BuildTrace.rcWarnings chain) $ \w ->
       putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
     report <- publishTracesForChain env pushParams cacheInfo chain
-    reportBuildTraceOutcome report
+    reportBuildTraceOutcome env report
 
 publishTracesForChain :: Env -> PushParams m r -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO BuildTrace.PublishOutcomeReport
 publishTracesForChain env pushParams cacheInfo chain = do
@@ -134,10 +135,10 @@ publishTracesForChain env pushParams cacheInfo chain = do
     (pciCapabilities cacheInfo)
     chain
 
-reportBuildTraceOutcome :: BuildTrace.PublishOutcomeReport -> IO ()
-reportBuildTraceOutcome BuildTrace.PublishOutcomeReport {..} = do
+reportBuildTraceOutcome :: Env -> BuildTrace.PublishOutcomeReport -> IO ()
+reportBuildTraceOutcome env BuildTrace.PublishOutcomeReport {..} = do
   forM_ porWarnings $ \w ->
-    putErrText $ color Yellow $ "Warning: build traces: " <> w
+    Deprecation.emitNotice (noticeTracker env) ("build-trace-warning:" <> w) ("build traces: " <> w)
   forM_ porErrors $ \err ->
     putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> err
 
@@ -229,6 +230,10 @@ withPushParamsWithCacheInfo' env pushOpts name pushSecret m = do
           }
       compressionMethod =
         fromMaybe BinaryCache.ZSTD (head $ catMaybes [Options.compressionMethod pushOpts, compressionMethodBackend])
+  Deprecation.emitCapabilityDeprecations
+    (noticeTracker env)
+    [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
+    (pciCapabilities cacheInfo)
 
   withStore $ \store ->
     m

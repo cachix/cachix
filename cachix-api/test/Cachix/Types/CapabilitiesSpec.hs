@@ -61,6 +61,16 @@ spec = do
     it "is Left when the parameters do not parse" $
       (capabilityParams publishBuildTraces decoded :: Maybe (Either Text Limit)) `shouldSatisfy` maybe False isLeft
 
+  describe "capabilityDeprecation" $ do
+    it "extracts deprecation metadata when deprecated is true" $ do
+      let caps = either (const mempty) identity (decodeCapabilities "{\"publish-build-traces-alpha\":{\"deprecated\":true,\"sunset\":\"2026-09-01T00:00:00Z\",\"message\":\"Upgrade cachix.\"}}")
+      capabilityDeprecation publishBuildTraces caps `shouldSatisfy` isJust
+      fmap message (capabilityDeprecation publishBuildTraces caps) `shouldBe` Just (Just "Upgrade cachix.")
+
+    it "returns Nothing when deprecated is false or absent" $ do
+      let caps = either (const mempty) identity (decodeCapabilities "{\"publish-build-traces-alpha\":{}}")
+      capabilityDeprecation publishBuildTraces caps `shouldBe` Nothing
+
   describe "BinaryCache" $ do
     it "decodes a cache without capabilities as offering nothing" $
       (capabilityNames . BinaryCache.capabilities <$> (eitherDecode legacyCache :: Either [Char] BinaryCache))

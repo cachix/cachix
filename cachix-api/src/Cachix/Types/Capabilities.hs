@@ -21,6 +21,10 @@ module Cachix.Types.Capabilities
     capabilityParams,
     capabilityNames,
     toList,
+
+    -- * Deprecation metadata
+    CapabilityDeprecation (..),
+    capabilityDeprecation,
   )
 where
 
@@ -31,11 +35,16 @@ import Data.Aeson
     ToJSON (..),
     ToJSONKey,
     Value (..),
+    object,
+    withObject,
+    (.:?),
+    (.=),
   )
 import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.Map.Strict as Map
 import qualified Data.OpenApi as OpenApi
 import qualified Data.Swagger as Swagger
+import Data.Time.Clock (UTCTime)
 import Protolude hiding (toList)
 
 -- | The name of a feature, such as @publish-build-traces@.
@@ -86,6 +95,41 @@ capabilityNames (Capabilities capabilities) = Map.keys capabilities
 
 toList :: Capabilities -> [(CapabilityName, Object)]
 toList (Capabilities capabilities) = Map.toList capabilities
+
+-- | Optional deprecation metadata attached to an advertised capability object,
+-- e.g. @{"publish-build-traces-alpha": {"deprecated": true, "sunset": "2026-07-01T00:00:00Z"}}@.
+data CapabilityDeprecation = CapabilityDeprecation
+  { deprecated :: Bool,
+    sunset :: Maybe UTCTime,
+    message :: Maybe Text,
+    docsUrl :: Maybe Text
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (NFData)
+
+instance FromJSON CapabilityDeprecation where
+  parseJSON = withObject "CapabilityDeprecation" $ \obj ->
+    CapabilityDeprecation
+      <$> (fromMaybe False <$> obj .:? "deprecated")
+      <*> obj .:? "sunset"
+      <*> obj .:? "message"
+      <*> obj .:? "docs_url"
+
+instance ToJSON CapabilityDeprecation where
+  toJSON CapabilityDeprecation {deprecated, sunset, message, docsUrl} =
+    object $
+      ["deprecated" .= deprecated]
+        <> ["sunset" .= s | Just s <- [sunset]]
+        <> ["message" .= m | Just m <- [message]]
+        <> ["docs_url" .= u | Just u <- [docsUrl]]
+
+-- | Return deprecation metadata for a capability when it is advertised with
+-- @"deprecated": true@.
+capabilityDeprecation :: CapabilityName -> Capabilities -> Maybe CapabilityDeprecation
+capabilityDeprecation name caps =
+  case capabilityParams name caps of
+    Just (Right dep) | deprecated dep -> Just dep
+    _ -> Nothing
 
 -- | Never fails, so that a capability with an unexpected format cannot break the
 -- response that contains it. The decoder ignores such a capability.

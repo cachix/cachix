@@ -9,6 +9,7 @@ where
 import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.Command.Push
 import Cachix.Client.Config qualified as Config
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env (Env (..))
 import Cachix.Client.InstallationMode qualified as InstallationMode
 import Cachix.Client.OptionsParser
@@ -133,6 +134,10 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
                     pciPublicSigningKeys = BinaryCache.publicSigningKeys bc
                   }
               pushParams = pmPushParams (Daemon.Types.daemonPushManager daemon)
+          Deprecation.emitCapabilityDeprecations
+            (noticeTracker env)
+            [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
+            (pciCapabilities cacheInfo)
           when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo) && not (null observedDrvs)) $
             ( do
                 chain <- BuildTrace.resolveChain store observedDrvs
@@ -140,7 +145,7 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
                   putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
                 report <- publishTracesForChain env pushParams cacheInfo chain
                 forM_ (BuildTrace.porWarnings report) $ \w ->
-                  putErrText $ color Yellow $ "Warning: build traces: " <> w
+                  Deprecation.emitNotice (noticeTracker env) ("build-trace-warning:" <> w) ("build traces: " <> w)
                 forM_ (BuildTrace.porErrors report) $ \err ->
                   putErrText $ color Yellow $ "Warning: failed to publish build traces: " <> err
             )

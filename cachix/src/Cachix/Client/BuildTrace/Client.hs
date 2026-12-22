@@ -118,12 +118,13 @@ queryMissingBuildTraces clientEnv token cacheName keysList = do
       Right batch -> do
         res <- runV3 clientEnv (V3.missingBuildTraces v3Client token cn (unchecked batch))
         pure $ case res of
-          Right (Right (Success (MissingTracesResponse absent) _ _)) -> (absent, [])
+          Right (Right (Success (MissingTracesResponse absent) _ warnings)) ->
+            (absent, map renderWarning (warningList warnings))
           Right (Left failureResp) ->
             (chunk, ["Failed to query missing build traces (will upload chunk): " <> renderFailure failureResp])
           Left err ->
             (chunk, ["HTTP error querying missing build traces (will upload chunk): " <> show err])
-  pure (Set.fromList (concatMap fst results), concatMap snd results)
+  pure (Set.fromList (concatMap fst results), ordNub (concatMap snd results))
 
 -- | Publish a single validated 'BuildTraceBatch' and inspect per-trace outcomes
 -- via 'matchBuildTraceResults' as well as server warnings.
@@ -280,4 +281,9 @@ publishResolvedChain clientEnv token cacheName domain publicKeys mSigningKey cap
             pure (PublishOutcomeReport ["Invalid build trace batch: " <> T.intercalate "; " (map renderBatchError (toList errs))] [])
           Right batch ->
             publishBuildTraceBatch clientEnv token cacheName batch
-      pure (PublishOutcomeReport [] missingWarnings <> mconcat reports)
+      let combined = PublishOutcomeReport [] missingWarnings <> mconcat reports
+      pure
+        PublishOutcomeReport
+          { porErrors = ordNub (porErrors combined),
+            porWarnings = ordNub (porWarnings combined)
+          }

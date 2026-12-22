@@ -80,6 +80,7 @@ library
     Cachix.Client.Command.Watch
     Cachix.Client.Config
     Cachix.Client.Config.Orphans
+    Cachix.Client.Deprecation
     Cachix.Client.Env
     Cachix.Client.Exception
     Cachix.Client.HumanSize
@@ -152,6 +153,7 @@ library
     , base64-bytestring
     , bytestring
     , cachix-api
+    , case-insensitive
     , concurrent-extra
     , conduit                 >=1.3.0
     , conduit-concurrent-map
@@ -289,6 +291,7 @@ test-suite cachix-test
     Daemon.PushManagerSpec
     Daemon.TaskQueueSpec
     Daemon.TTLCacheSpec
+    DeprecationSpec
     DeploySpec
     EnvSpec
     InstallationModeSpec

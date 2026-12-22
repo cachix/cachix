@@ -26,11 +26,12 @@
 --
 -- The @data@ field of the response has one result for each key:
 --
--- > [{"key": {"drv_path": "<hash>-hello.drv", "output_name": "out"}, "outcome": "stored"}]
+-- > {"results": [{"key": {"drv_path": "<hash>-hello.drv", "output_name": "out"}, "outcome": "stored"}]}
 --
--- The types 'PublishRequest' and 'TraceResult' have the same structure as this
--- JSON. The types 'BuildTraceBatch' and 'BuildTraceResults' hold the same data
--- after validation. Use the validated types in clients and handlers.
+-- The types 'PublishRequest', 'PublishResponse', and 'TraceResult' have the same
+-- structure as this JSON. The types 'BuildTraceBatch' and 'BuildTraceResults'
+-- hold the same data after validation. Use the validated types in clients and
+-- handlers.
 module Cachix.API.V3.BuildTraces
   ( -- * Routes
     PublishBuildTraces,
@@ -38,12 +39,14 @@ module Cachix.API.V3.BuildTraces
 
     -- * Wire types
     PublishRequest (..),
+    PublishResponse (..),
     Trace (..),
     TraceKey (..),
     TraceValue (..),
     TraceSignature (..),
     DependencySource (..),
     DependencyTarget (..),
+    DependencyTargets (..),
     DependencyEntry (..),
     dependencySourceOptions,
     MissingTracesRequest (..),
@@ -107,12 +110,13 @@ import Cachix.Nix.StorePath
     renderOutputName,
   )
 import Cachix.Types.Session (Session)
-import Data.Aeson (FromJSON (..), Options (..), SumEncoding (..), ToJSON (..), camelTo2, genericParseJSON, genericToJSON)
+import Data.Aeson (FromJSON (..), Options (..), SumEncoding (..), ToJSON (..), camelTo2, genericParseJSON, genericToJSON, withObject, (.:), (.:?))
 import qualified Data.Graph as Graph
 import qualified Data.Map.Strict as Map
 import qualified Data.OpenApi as OpenApi
 import qualified Data.Set as Set
 import qualified Data.Swagger as Swagger
+import qualified Data.Text as Text
 import Numeric.Natural (Natural)
 import Protolude hiding (Location, from, trace)
 import Servant.API (Capture, JSON, Lenient, ReqBody', Required, StdMethod (POST), (:>))
@@ -145,13 +149,23 @@ type MissingBuildTraces =
 -- * Wire types
 
 -- | The request body, before validation. See 'BuildTraceBatch'.
+-- Both @build_traces@ and @dependencies@ are optional and default to empty.
 data PublishRequest = PublishRequest
-  { buildTraces :: [Trace],
+  { buildTraces :: Maybe [Trace],
     dependencies :: Maybe [DependencyEntry]
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
   deriving (ToJSON, FromJSON) via Wire PublishRequest
+
+-- | The @data@ object of a publish response, before validation. See
+-- 'BuildTraceResults'.
+data PublishResponse = PublishResponse
+  { results :: [TraceResult]
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (NFData)
+  deriving (ToJSON, FromJSON) via Wire PublishResponse
 
 -- | The source node of a dependency entry.
 --
@@ -196,12 +210,20 @@ data DependencyTarget
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
 
+-- | The direct dependency targets of a source node, grouped by target kind.
+data DependencyTargets = DependencyTargets
+  { traces :: Maybe [TraceKey],
+    derivations :: Maybe [DerivationBasename]
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (NFData)
+  deriving (ToJSON, FromJSON) via Wire DependencyTargets
+
 -- | Direct 1-hop dependencies from a build trace, intermediate derivation, or
 -- cached store output to build traces and\/or intermediate derivations.
 data DependencyEntry = DependencyEntry
   { from :: DependencySource,
-    traces :: Maybe [TraceKey],
-    derivations :: Maybe [DerivationBasename]
+    dependsOn :: DependencyTargets
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
@@ -241,14 +263,19 @@ instance Swagger.ToSchema TraceKey where
 instance OpenApi.ToSchema TraceKey where
   declareNamedSchema = OpenApi.genericDeclareNamedSchema (OpenApi.fromAesonOptions jsonOptions)
 
--- | The store path of the output, with signatures.
+-- | The store path of the output, with optional signatures.
 --
--- Both fields are required, as in the @build-trace-entry-v3@ JSON schema of Nix.
--- The list of signatures can be empty. Read the signatures with 'signaturesOf'.
+-- @out_path@ is required. @signatures@ is optional and defaults to an empty
+-- list (managed caches sign entries automatically). Read the signatures with
+-- 'signaturesOf'.
 data TraceValue = TraceValue {outPath :: Basename, signatures :: [TraceSignature]}
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
-  deriving (ToJSON, FromJSON) via Wire TraceValue
+  deriving (ToJSON) via Wire TraceValue
+
+instance FromJSON TraceValue where
+  parseJSON = withObject "TraceValue" $ \obj ->
+    TraceValue <$> obj .: "out_path" <*> (fromMaybe [] <$> obj .:? "signatures")
 
 -- | A signature of a build trace, and the name of the key that made it. This is a
 -- 'Signature' with field names in snake case.
@@ -322,6 +349,10 @@ data BatchError
     -- are the key, the position of the first build trace, and the position of the
     -- later one.
     ConflictingOutputs TraceKey Natural Natural
+  | -- | Two build traces have the same derivation hash and output name, but
+    -- different derivation basenames. The fields are the later key, the position
+    -- of the first build trace, and the position of the later one.
+    ConflictingDerivationPath TraceKey Natural Natural
   | -- | The number of different keys.
     TooManyTraces Natural
   | -- | The key, the position of its first build trace, and the number of different
@@ -331,7 +362,8 @@ data BatchError
     TooManyDependencies Natural
   | -- | A dependency entry lists its own source node as a target. Fields are
     -- the source node, entry index in @dependencies@, and target index within
-    -- @traces@ (for 'SourceTrace') or @derivations@ (for 'SourceDerivation').
+    -- @depends_on.traces@ (for 'SourceTrace') or @depends_on.derivations@ (for
+    -- 'SourceDerivation').
     SelfDependency DependencySource Natural Natural
   | -- | The @dependencies@ in this batch contain a cycle.
     DependencyCycle (NonEmpty DependencyTarget)
@@ -380,7 +412,9 @@ mergeBuildTracesWithDeps traces deps =
       let hk = traceHashKey key
        in case Map.lookup hk merged of
             Just (first', existingKey, old@TraceValue {outPath})
-              | existingKey /= key || outPath /= newOutPath ->
+              | existingKey /= key ->
+                  (found <> [ConflictingDerivationPath key first' position], merged)
+              | outPath /= newOutPath ->
                   (found <> [ConflictingOutputs key first' position], merged)
               | otherwise ->
                   ( found,
@@ -418,7 +452,7 @@ mergeBuildTracesWithDeps traces deps =
                 sourceHashKey from == targetHashKey (TargetDerivation child)
               ]
             SourceOutput {} -> []
-        | (entryIdx, DependencyEntry {from, traces = mTraces, derivations = mDrvs}) <- zip [0 ..] deps
+        | (entryIdx, DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces, derivations = mDrvs}}) <- zip [0 ..] deps
         ]
 
     -- Group dependencies by canonical NodeHashKey, preserving the first source
@@ -428,7 +462,7 @@ mergeBuildTracesWithDeps traces deps =
       Map.filter (not . Map.null . snd) $
         foldl' addGroup Map.empty deps
       where
-        addGroup acc DependencyEntry {from, traces = mTraces, derivations = mDrvs} =
+        addGroup acc DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces, derivations = mDrvs}} =
           let pHash = sourceHashKey from
               allTargets =
                 map TargetTrace (fromMaybe [] mTraces)
@@ -478,11 +512,12 @@ makeBuildTraceBatchWithDeps traces deps = case mergeBuildTracesWithDeps traces d
 renderBatchError :: BatchError -> Text
 renderBatchError = \case
   ConflictingOutputs key _ _ -> "Build trace " <> renderKey key <> " has two different output paths in the request"
+  ConflictingDerivationPath key _ _ -> "Build trace " <> renderKey key <> " has a different derivation basename than another build trace with the same derivation hash in the request"
   TooManyTraces _ -> "Too many build traces: a request can have at most " <> show maxBuildTracesPerBatch
   TooManySignatures key _ _ -> "Too many signatures for build trace " <> renderKey key <> ": a build trace can have at most " <> show maxSignaturesPerBuildTrace
   TooManyDependencies _ -> "Too many dependency edges: a request can have at most " <> show maxDependencyEdgesPerBatch
   SelfDependency src _ _ -> "Dependency source " <> renderDependencySource src <> " cannot depend on itself"
-  DependencyCycle (node :| _) -> "Build trace dependencies contain a cycle involving " <> renderDependencyTarget node
+  DependencyCycle nodes -> "Build trace dependencies contain a cycle involving " <> Text.intercalate ", " (map renderDependencyTarget (toList nodes))
 
 -- | The build traces in the batch, sorted by key.
 buildTraceBatchEntries :: BuildTraceBatch -> [Trace]
@@ -493,8 +528,11 @@ buildTraceBatchDependencies :: BuildTraceBatch -> [DependencyEntry]
 buildTraceBatchDependencies BuildTraceBatch {batchDependencies} =
   [ DependencyEntry
       { from = parent,
-        traces = nonEmptyList [k | TargetTrace k <- Set.toAscList children],
-        derivations = nonEmptyList [d | TargetDerivation d <- Set.toAscList children]
+        dependsOn =
+          DependencyTargets
+            { traces = nonEmptyList [k | TargetTrace k <- Set.toAscList children],
+              derivations = nonEmptyList [d | TargetDerivation d <- Set.toAscList children]
+            }
       }
   | (parent, children) <- Map.toAscList batchDependencies
   ]
@@ -504,13 +542,17 @@ buildTraceBatchDependencies BuildTraceBatch {batchDependencies} =
 
 instance ToJSON BuildTraceBatch where
   toJSON batch =
-    toJSON
-      PublishRequest
-        { buildTraces = buildTraceBatchEntries batch,
-          dependencies = case buildTraceBatchDependencies batch of
-            [] -> Nothing
-            xs -> Just xs
-        }
+    let entries = buildTraceBatchEntries batch
+        deps = buildTraceBatchDependencies batch
+     in toJSON
+          PublishRequest
+            { buildTraces = case (entries, deps) of
+                ([], _ : _) -> Nothing
+                _ -> Just entries,
+              dependencies = case deps of
+                [] -> Nothing
+                xs -> Just xs
+            }
 
 -- * Missing request
 
@@ -610,14 +652,16 @@ fromTraceResult TraceResult {key, outcome, errors} =
     Recognized Rejected -> OutcomeRejected <$> errors
     Unrecognized name -> Just (OutcomeUnknown name)
 
--- | Encodes as a list of 'TraceResult'.
+-- | Encodes as @{"results": [...]}@.
 instance ToJSON BuildTraceResults where
-  toJSON (BuildTraceResults results) = toJSON (uncurry toTraceResult <$> Map.toAscList results)
+  toJSON (BuildTraceResults results) =
+    toJSON PublishResponse {results = uncurry toTraceResult <$> Map.toAscList results}
 
 -- | Fails if a rejected build trace has no errors, or if a key has two results.
 instance FromJSON BuildTraceResults where
   parseJSON found = do
-    results <- maybe (Prelude.fail "A rejected build trace has no errors") pure . traverse fromTraceResult =<< parseJSON found
+    PublishResponse {results = rawResults} <- parseJSON found
+    results <- maybe (Prelude.fail "A rejected build trace has no errors") pure (traverse fromTraceResult rawResults)
     let byKey = Map.fromList results
     when (Map.size byKey /= length results) $
       Prelude.fail "The response has more than one result for the same build trace key"

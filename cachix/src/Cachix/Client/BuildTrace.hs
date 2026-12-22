@@ -51,7 +51,7 @@ import Cachix.Client.BuildTrace.ATerm
 import Cachix.Client.BuildTrace.Client
 import Cachix.Client.BuildTrace.Graph
 import Cachix.Client.CNix qualified as CNix
-import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceValue (..))
+import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceKey (..), BuildTraceValue (..))
 import Cachix.Nix.StorePath (parseBasename)
 import Control.Exception.Safe (catchAny)
 import Data.ByteString qualified as BS
@@ -142,7 +142,7 @@ collectResolvedInputDrvs store inputSrcs = do
 
 -- | Discover the build trace root key(s) for @cachix pin@ matching the exact
 -- pinned store path.
-resolvePinTraceRoots :: Store -> StorePath -> IO (Maybe [TraceKey])
+resolvePinTraceRoots :: Store -> StorePath -> IO (Maybe [BuildTraceKey])
 resolvePinTraceRoots store sp = do
   pathBytes <- Store.storePathToPath store sp
   let fp = toS (decodeUtf8With lenientDecode pathBytes :: Text)
@@ -159,4 +159,4 @@ resolvePinTraceRoots store sp = do
             ]
   pure $ case matching of
     [] -> Nothing
-    ks -> Just ks
+    ks -> Just [BuildTraceKey drv out | TraceKey drv out <- ks]

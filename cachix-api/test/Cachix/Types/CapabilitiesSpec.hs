@@ -29,7 +29,7 @@ spec :: Spec
 spec = do
   describe "JSON" $ do
     it "decodes a capability without parameters" $
-      (hasCapability publishBuildTraces <$> decodeCapabilities "{\"publish-build-traces\":{}}") `shouldBe` Right True
+      (hasCapability publishBuildTraces <$> decodeCapabilities "{\"publish-build-traces-alpha\":{}}") `shouldBe` Right True
 
     it "treats a missing name as not offered" $
       (hasCapability publishBuildTraces <$> decodeCapabilities "{}") `shouldBe` Right False
@@ -39,18 +39,18 @@ spec = do
 
     it "ignores a capability whose parameters are not an object, and keeps the others" $
       for_ ["true", "null", "[]"] $ \parameters ->
-        (capabilityNames <$> decodeCapabilities ("{\"future-v1\":" <> parameters <> ",\"publish-build-traces\":{}}"))
+        (capabilityNames <$> decodeCapabilities ("{\"future-v1\":" <> parameters <> ",\"publish-build-traces-alpha\":{}}"))
           `shouldBe` Right [publishBuildTraces]
 
     it "offers nothing when the capabilities are not an object" $
-      for_ ["[\"publish-build-traces\"]", "null", "true"] $ \capabilities ->
+      for_ ["[\"publish-build-traces-alpha\"]", "null", "true"] $ \capabilities ->
         decodeCapabilities capabilities `shouldBe` Right mempty
 
     it "encodes a flag as an empty object" $
-      encode (flag publishBuildTraces) `shouldBe` "{\"publish-build-traces\":{}}"
+      encode (flag publishBuildTraces) `shouldBe` "{\"publish-build-traces-alpha\":{}}"
 
   describe "capabilityParams" $ do
-    let decoded = either (const mempty) identity (decodeCapabilities "{\"batch-v1\":{\"limit\":256},\"publish-build-traces\":{}}")
+    let decoded = either (const mempty) identity (decodeCapabilities "{\"batch-v1\":{\"limit\":256},\"publish-build-traces-alpha\":{}}")
 
     it "decodes the parameters" $
       capabilityParams batchV1 decoded `shouldBe` Just (Right (Limit 256))

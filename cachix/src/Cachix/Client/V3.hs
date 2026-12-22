@@ -46,10 +46,8 @@ import Servant.API.Generic (ToServantApi, fromServant)
 import Servant.Auth.Client ()
 import Servant.Client.Streaming (AsClientT, ClientEnv, ClientError, ClientM, client, withClientM)
 
--- | The mounted v3 HTTP API.
---
--- For now, v3 routes live below @/api/v1@ beside the v1 routes.
-type PublicAPIV3 = "api" :> "v1" :> ToServantApi V3.API
+-- | The mounted v3-alpha HTTP API.
+type PublicAPIV3 = "api" :> "v3-alpha" :> ToServantApi V3.API
 
 -- | Servant client record for all v3 HTTP API endpoints.
 v3Client :: V3.API (AsClientT ClientM)

@@ -80,6 +80,7 @@ spec = do
   let notFound = NotFound (Known CacheNotFound {cache = mycache})
       keyName = fromMaybe (panic "key name") (Signature.parseKeyName "mycache-1")
       existing = fromMaybe (panic "basename") (StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo")
+      existingDrv = fromMaybe (panic "derivation basename") (StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv")
       writeCache = PermissionInsufficient {required = Write, resource = Resource {kind = Cache, name = "mycache"}}
       violation location problem = Known Violation {location, problem, message = "M."}
 
@@ -144,6 +145,7 @@ spec = do
       Known CacheNotFound {cache = mycache} `roundTrips` ["cache"]
       Known SigningKeyMissing {cache = mycache} `roundTrips` ["cache"]
       Known KeyConflict {existingOutPath = existing} `roundTrips` ["existing_out_path"]
+      Known DerivationConflict {existingDrvPath = existingDrv} `roundTrips` ["existing_drv_path"]
       Known InvalidSignature `roundTrips` []
       Known UnknownField {location = body [Member "dry_run"]} `roundTrips` ["location"]
       Known UnknownParameter {location = InQuery "limit"} `roundTrips` ["location"]
@@ -179,7 +181,7 @@ spec = do
       codeName RouteNotFound `shouldBe` "route_not_found"
       map codeName [PublishRouteNotFound RouteNotFound, CacheNotFound {cache = mycache}] `shouldBe` ["route_not_found", "cache_not_found"]
       codeName SigningKeyMissing {cache = mycache} `shouldBe` "signing_key_missing"
-      map codeName [KeyConflict {existingOutPath = existing}, InvalidSignature] `shouldBe` ["key_conflict", "invalid_signature"]
+      map codeName [KeyConflict {existingOutPath = existing}, DerivationConflict {existingDrvPath = existingDrv}, InvalidSignature] `shouldBe` ["key_conflict", "derivation_conflict", "invalid_signature"]
       map codeName [UnknownField {location = body []}, UnknownParameter {location = InQuery "limit"}] `shouldBe` ["unknown_field", "unknown_parameter"]
       codeName SignatureIgnored {location = body [], keyName} `shouldBe` "signature_ignored"
       map (\problem -> codeName Violation {location = body [], problem, message = "M."}) [Malformed, Missing, Invalid, TooMany {limit = 2, actual = 3}, Conflict {conflictsWith = body []}]

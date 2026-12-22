@@ -1,16 +1,24 @@
+{-# LANGUAGE QuasiQuotes #-}
+{-# LANGUAGE TemplateHaskell #-}
+
 module BuildTraceSpec (spec) where
 
-import Cachix.API.V3.BuildTraces (DependencyEntry (..), DependencySource (..), DependencyTargets (..), Trace (..), TraceKey (..), TraceValue (..))
+import Cachix.API.V3.BuildTraces (BuildTraceOutcome (..), DependencyEntry (..), DependencySource (..), DependencyTargets (..), Trace (..), TraceKey (..), TraceValue (..))
+import Cachix.API.V3.BuildTraces.Codes (BuildTraceError (..))
+import Cachix.API.V3.Codes (OrUnknown (..), RawError (..))
 import Cachix.Client.BuildTrace
   ( DrvOutput (..),
     InputDrvNode (..),
     ParsedDrv (..),
+    PublishOutcomeReport (..),
     ResolvedChain (..),
     computedPlaceholder,
     downstreamPlaceholder,
+    emptyResolvedChain,
     parseATermDrv,
     parseATermDrvBytes,
     planPublishBatches,
+    publishResolvedChain,
     renderATermDrv,
     renderATermDrvBytes,
     resolveDerivationInMemory,
@@ -18,8 +26,11 @@ import Cachix.Client.BuildTrace
     resolveSigningKeyName,
     splitDependencies,
   )
-import Cachix.Client.CNix (parseRealisationPayload)
+import Cachix.Client.BuildTrace.Client (classifyBuildTraceOutcome)
+import Cachix.Client.CNix (enableBuildTraceFeature, parseRealisationPayload, queryBuildTrace)
+import Cachix.Client.Env qualified as ClientEnv
 import Cachix.Client.Secrets (SigningKey (..))
+import Cachix.Client.WatchStore (parseCaLockPath)
 import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceKey (..), BuildTraceValue (..))
 import Cachix.Nix.Signature (renderKeyName, renderSignature)
 import Cachix.Nix.StorePath
@@ -31,16 +42,78 @@ import Cachix.Nix.StorePath
     parseOutputName,
     renderBasename,
     renderDerivationBasename,
+    renderOutputName,
   )
+import Cachix.Types.Capabilities qualified as Capabilities
 import Crypto.Sign.Ed25519 (PublicKey (..), SecretKey (..), toPublicKey)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
+import Data.ByteString.Unsafe (unsafePackMallocCString)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Hercules.CNix qualified as CNix
+import Hercules.CNix.Store (Store (..))
+import Hercules.CNix.Store qualified as Store
+import Hercules.CNix.Store.Context qualified as CNixContext
+import Language.C.Inline.Cpp qualified as C
+import Language.C.Inline.Cpp.Exception (throwBlock)
 import Protolude hiding (toS)
 import Protolude.Conv (toS)
+import Servant.Auth.Client (Token (..))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
+
+C.context (CNixContext.context <> C.bsCtx)
+
+C.include "<hercules-ci-cnix/string.hxx>"
+
+C.include "<nix/store/path.hh>"
+
+C.include "<nix/store/realisation.hh>"
+
+C.include "<nix/store/store-api.hh>"
+
+C.include "<nix/util/configuration.hh>"
+
+C.include "<nix/util/experimental-features.hh>"
+
+C.include "<nix/util/serialise.hh>"
+
+C.include "<nix/util/signature/signer.hh>"
+
+C.verbatim "typedef nix::ref<nix::Store> refStore;"
+
+registerTestBuildTrace :: Store -> DerivationBasename -> OutputName -> Text -> IO Basename
+registerTestBuildTrace (Store storePtr) drvBase outName sigText = do
+  let drvBytes = encodeUtf8 (renderDerivationBasename drvBase)
+      outNameBytes = encodeUtf8 (renderOutputName outName)
+      sigBytes = encodeUtf8 sigText
+  cstr <-
+    [throwBlock| const char * {
+      auto & store = **$(refStore* storePtr);
+      nix::StringSource src(std::string_view("hello build trace"));
+      auto outSp = store.addToStoreFromDump(
+        src,
+        "ca-hello",
+        nix::FileSerialisationMethod::Flat,
+        nix::ContentAddressMethod::Raw::Flat
+      );
+      nix::DrvOutput id{
+        nix::StorePath(std::string_view($bs-ptr:drvBytes, $bs-len:drvBytes)),
+        std::string($bs-ptr:outNameBytes, $bs-len:outNameBytes)
+      };
+      std::set<nix::Signature> sigs;
+      if ($bs-len:sigBytes > 0) {
+        sigs.insert(nix::Signature::parse(std::string_view($bs-ptr:sigBytes, $bs-len:sigBytes)));
+      }
+      nix::Realisation r{{outSp, std::move(sigs)}, std::move(id)};
+      store.registerDrvOutput(r);
+      return hercules_ci_cnix::stringdup(std::string(outSp.to_string()));
+    }|]
+  outText <- decodeUtf8With lenientDecode <$> unsafePackMallocCString cstr
+  pure (mustBase outText)
 
 spec :: Spec
 spec = describe "Cachix.Client.BuildTrace" $ do
@@ -82,7 +155,7 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           renderATermDrv parsed `shouldBe` aterm
           parseATermDrv (renderATermDrv parsed) `shouldBe` Right parsed
 
-  describe "CNix realisation payload parsing" $ do
+  describe "CNix queryBuildTrace (real Nix store)" $ do
     it "parses outPath and signatures returned from C++ queryBuildTrace" $ do
       let sigB64 = decodeUtf8With lenientDecode (B64.encode (BS.replicate 64 1))
           payload = "1111111111111111111111111111111a-hello\ncache.cachix.org-1:" <> sigB64
@@ -91,6 +164,29 @@ spec = describe "Cachix.Client.BuildTrace" $ do
         Just (BuildTraceValue out sigs) -> do
           out `shouldBe` mustBase "1111111111111111111111111111111a-hello"
           map renderSignature sigs `shouldBe` ["cache.cachix.org-1:" <> sigB64]
+
+    it "round-trips a registered build trace and signatures through Nix libstore" $ do
+      CNix.init
+      enableBuildTraceFeature
+      withSystemTempDirectory "cachix-bt-store" $ \dir ->
+        Store.withStoreFromURI (toS dir) $ \store -> do
+          let drvBase = mustDrv "0000000000000000000000000000009a-ca-hello.drv"
+              missingDrv = mustDrv "0000000000000000000000000000009b-absent.drv"
+              outName = mustOut "out"
+              sigB64 = decodeUtf8With lenientDecode (B64.encode (BS.replicate 64 2))
+              sigText = "test.cachix.org-1:" <> sigB64
+          outBase <- registerTestBuildTrace store drvBase outName sigText
+          res <- queryBuildTrace store (BuildTraceKey drvBase outName)
+          case res of
+            Left err -> expectationFailure ("queryBuildTrace failed: " <> show err)
+            Right Nothing -> expectationFailure "expected Just BuildTraceValue from queryBuildTrace, got Nothing"
+            Right (Just (BuildTraceValue foundOut foundSigs)) -> do
+              foundOut `shouldBe` outBase
+              map renderSignature foundSigs `shouldBe` [sigText]
+          absentRes <- queryBuildTrace store (BuildTraceKey missingDrv outName)
+          case absentRes of
+            Left err -> expectationFailure ("queryBuildTrace for missing key failed: " <> show err)
+            Right found -> found `shouldBe` Nothing
 
   describe "placeholders and in-memory resolution" $ do
     it "generates 53-char Nix downstream and computed placeholders starting with '/'" $ do
@@ -400,6 +496,52 @@ spec = describe "Cachix.Client.BuildTrace" $ do
         `shouldBe` Just "mycache.custom.domain-2"
       fmap renderKeyName (resolveSigningKeyName "mycache" "cachix.org" [] (SigningKey sk))
         `shouldBe` Just "mycache.cachix.org-1"
+
+    it "fails clearly when publishing build traces without an auth token" $ do
+      let drv = mustDrv "000000000000000000000000000000aa-self.drv"
+          outName = mustOut "out"
+          out = mustBase "111111111111111111111111111111aa-self"
+          chain =
+            emptyResolvedChain
+              { rcTraces = Map.singleton (TraceKey drv outName) (mkTrace drv outName out)
+              }
+          caps = Capabilities.flag Capabilities.publishBuildTraces
+      opts <- ClientEnv.defaultCachixOptions
+      cEnv <- ClientEnv.createClientEnv opts
+      report <- publishResolvedChain cEnv (Token "") "self-cache" "cachix.org" [] Nothing caps chain
+      porErrors report `shouldSatisfy` (not . null)
+      T.concat (porErrors report) `shouldSatisfy` T.isInfixOf "auth token"
+
+    it "classifies per-trace publish outcomes per the v3 contract" $ do
+      let drv = mustDrv "000000000000000000000000000000ab-outcome.drv"
+          tk = TraceKey drv (mustOut "out")
+          existingOut = mustBase "111111111111111111111111111111ab-existing"
+      classifyBuildTraceOutcome tk OutcomeStored `shouldBe` ([], [])
+      classifyBuildTraceOutcome tk (OutcomeRejected (Known (KeyConflict existingOut) :| [])) `shouldBe` ([], [])
+      classifyBuildTraceOutcome tk (OutcomeRejected (Known (DerivationConflict drv) :| [])) `shouldBe` ([], [])
+      let (sigErrs, sigWarns) = classifyBuildTraceOutcome tk (OutcomeRejected (Known InvalidSignature :| []))
+      sigErrs `shouldSatisfy` (not . null)
+      sigWarns `shouldBe` []
+      let (unkErrs, unkWarns) =
+            classifyBuildTraceOutcome
+              tk
+              (OutcomeRejected (Unknown (RawError "future_code" "Future rejection" Map.empty) :| []))
+      unkErrs `shouldBe` []
+      unkWarns `shouldSatisfy` (not . null)
+      let (unkOutErrs, unkOutWarns) = classifyBuildTraceOutcome tk (OutcomeUnknown "future_outcome")
+      unkOutErrs `shouldBe` []
+      unkOutWarns `shouldSatisfy` (not . null)
+
+    it "parses floating-CA .drv.<output> lock paths in WatchStore" $ do
+      let drv = mustDrv "8zk88lsf5n8mwgz74s52dw7g8zlcx0cq-cachix-test-watchstore-pkg.drv"
+      parseCaLockPath "/nix/store/8zk88lsf5n8mwgz74s52dw7g8zlcx0cq-cachix-test-watchstore-pkg.drv.out"
+        `shouldBe` Just (drv, mustOut "out")
+      parseCaLockPath "/nix/store/8zk88lsf5n8mwgz74s52dw7g8zlcx0cq-cachix-test-watchstore-pkg.drv.dev"
+        `shouldBe` Just (drv, mustOut "dev")
+      parseCaLockPath "/nix/store/8zk88lsf5n8mwgz74s52dw7g8zlcx0cq-cachix-test-watchstore-pkg.drv"
+        `shouldBe` Nothing
+      parseCaLockPath "/nix/store/ysyd7q9hcinj1vwmyijpplfnzvwc7ra7-cachix-test-watchstore-input"
+        `shouldBe` Nothing
 
 -- * Helpers
 

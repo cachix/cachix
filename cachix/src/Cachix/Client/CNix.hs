@@ -19,6 +19,8 @@ module Cachix.Client.CNix
 
     -- * Path info & build traces
     validPathInfoCA,
+    enableBuildTraceFeature,
+    preferDaemonStoreIfAvailable,
     queryBuildTrace,
     parseRealisationPayload,
 
@@ -56,6 +58,18 @@ C.include "<nix/store/store-api.hh>"
 
 C.include "<nix/store/realisation.hh>"
 
+C.include "<nix/store/globals.hh>"
+
+C.include "<nix/util/configuration.hh>"
+
+C.include "<nix/util/environment-variables.hh>"
+
+C.include "<nix/util/experimental-features.hh>"
+
+C.include "<nix/util/file-system.hh>"
+
+C.include "<nix/util/users.hh>"
+
 C.include "<hercules-ci-cnix/string.hxx>"
 
 -- Copies of typedefs from hercules-ci-cnix/store.hxx.
@@ -66,32 +80,18 @@ C.verbatim "typedef nix::ref<nix::Store> refStore;"
 C.verbatim "typedef nix::ref<const nix::ValidPathInfo> refValidPathInfo;"
 
 C.verbatim
-  "template <typename DrvOut>\n\
-  \concept HasDrvPathBuildTrace = requires(DrvOut d, nix::StorePath sp, std::string out) {\n\
-  \  DrvOut{sp, out};\n\
-  \  { d.drvPath } -> std::convertible_to<nix::StorePath>;\n\
-  \};\n\
-  \template <typename DrvOut = nix::DrvOutput>\n\
-  \static const char * cachix_query_build_trace(nix::Store & store, std::string_view drvBase, std::string_view outName) {\n\
-  \  if constexpr (HasDrvPathBuildTrace<DrvOut>) {\n\
-  \    nix::StorePath drvSp(drvBase);\n\
-  \    std::string outputName(outName);\n\
-  \    auto realisation = store.queryRealisation(DrvOut{drvSp, outputName});\n\
-  \    if (!realisation) return nullptr;\n\
-  \    std::string encoded(realisation->outPath.to_string());\n\
-  \    for (const auto & sig : realisation->signatures) {\n\
-  \      encoded.push_back('\\n');\n\
-  \      if constexpr (requires { sig.to_string(); }) {\n\
-  \        encoded.append(sig.to_string());\n\
-  \      } else {\n\
-  \        encoded.append(sig);\n\
-  \      }\n\
-  \    }\n\
-  \    return hercules_ci_cnix::stringdup(encoded);\n\
-  \  } else {\n\
-  \    (void)store; (void)drvBase; (void)outName;\n\
-  \    return nullptr;\n\
+  "static const char * cachix_query_build_trace(nix::Store & store, std::string_view drvBase, std::string_view outName) {\n\
+  \  nix::experimentalFeatureSettings.require(nix::Xp::CaDerivations);\n\
+  \  nix::StorePath drvSp(drvBase);\n\
+  \  std::string outputName(outName);\n\
+  \  auto realisation = store.queryRealisation(nix::DrvOutput{drvSp, outputName});\n\
+  \  if (!realisation) return nullptr;\n\
+  \  std::string encoded(realisation->outPath.to_string());\n\
+  \  for (const auto & sig : realisation->signatures) {\n\
+  \    encoded.push_back('\\n');\n\
+  \    encoded.append(sig.to_string());\n\
   \  }\n\
+  \  return hercules_ci_cnix::stringdup(encoded);\n\
   \}"
 
 -- | Error when resolving a store path
@@ -217,11 +217,48 @@ validPathInfoCA vpi = do
     then pure Nothing
     else Just . decodeUtf8With lenientDecode <$> unsafePackMallocCString cstr
 
+-- | Enable Nix's @ca-derivations@ experimental feature in the current process
+-- before opening a 'Store'. Nix's local SQLite store only prepares its
+-- @Realisations@ statements when @ca-derivations@ is enabled at open time;
+-- calling 'queryBuildTrace' on a store opened without it triggers an assertion
+-- abort inside Nix.
+enableBuildTraceFeature :: IO ()
+enableBuildTraceFeature =
+  [throwBlock| void {
+    nix::experimentalFeatureSettings.set("extra-experimental-features", "ca-derivations");
+  }|]
+
+-- | Prefer connecting to @nix-daemon@ over opening a @LocalStore@ directly when
+-- running as root with @store = auto@ and the daemon socket is present.
+--
+-- In Nix >= 2.35, opening @LocalStore@ directly as root on a read-only
+-- @/nix/store@ (such as NixOS) requires entering a private mount namespace via
+-- @unshare(CLONE_NEWNS)@, which is unsafe to toggle from a single thread in
+-- GHC's multi-threaded RTS. Connecting to @nix-daemon@ avoids remounting
+-- @/nix/store@ and also uses the versioned daemon wire protocol when the host
+-- runs a newer Nix daemon than the linked @libnixstore@.
+preferDaemonStoreIfAvailable :: IO ()
+preferDaemonStoreIfAvailable =
+  [throwBlock| void {
+    #ifndef _WIN32
+    const auto & current = nix::settings.storeUri.get();
+    if (nix::isRootUser()
+        && std::holds_alternative<nix::StoreReference::Auto>(current.variant)) {
+      auto envSock = nix::getEnv("NIX_DAEMON_SOCKET_PATH");
+      std::filesystem::path sockPath = envSock
+        ? std::filesystem::path(*envSock)
+        : (nix::settings.nixStateDir / "daemon-socket" / "socket");
+      if (nix::pathExists(sockPath)) {
+        nix::settings.storeUri = nix::StoreReference::parse("daemon", current.params);
+      }
+    }
+    #endif
+  }|]
+
 -- | Query a local Nix build trace (@build-trace-v2@, Nix >= 2.35) directly via
 -- @nix::Store::queryRealisation@ without spawning the @nix@ CLI.
 --
--- Returns @Right Nothing@ when the build trace is absent or when linked
--- against Nix < 2.35 (which does not use store-path-keyed build traces).
+-- Returns @Right Nothing@ when the build trace is absent.
 queryBuildTrace :: Store -> BuildTraceKey -> IO (Either NixError (Maybe BuildTraceValue))
 queryBuildTrace (Store storePtr) (BuildTraceKey drvBase outName) =
   ( Right <$> do

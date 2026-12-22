@@ -144,7 +144,7 @@ set -f # disable globbing
 
 exec ${toS cachixBin :: Text} daemon push \\
   --socket ${toS socketPath :: Text} \\
-  $OUT_PATHS
+  $OUT_PATHS $DRV_PATH
   |]
 
 -- | Maximum length for Unix socket paths (sizeof(sockaddr_un.sun_path)).

@@ -1,5 +1,8 @@
 module Daemon.PushManagerSpec where
 
+import Cachix.API.V3.BuildTraces qualified as V3.BuildTraces
+import Cachix.Client.BuildTrace qualified as BuildTrace
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env qualified as Env
 import Cachix.Client.OptionsParser (defaultPushOptions)
 import Cachix.Client.Push (PushSecret (PushToken))
@@ -13,6 +16,8 @@ import Cachix.Daemon.ShutdownLatch qualified as ShutdownLatch
 import Cachix.Daemon.TaskQueue qualified as TaskQueue
 import Cachix.Daemon.Types.PushEvent (PushEvent (..), PushEventMessage (..))
 import Cachix.Daemon.Types.PushManager
+import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceKey (..), BuildTraceValue (..))
+import Cachix.Nix.StorePath (parseBasename, parseDerivationBasename, parseOutputName)
 import Cachix.Types.BinaryCache qualified as BinaryCache
 import Cachix.Types.Permission (Permission (Write))
 import Control.Concurrent.Async qualified as Async
@@ -20,6 +25,7 @@ import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM.TVar
 import Control.Monad (fail)
 import Control.Retry (defaultRetryStatus)
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Time (getCurrentTime)
 import Hercules.CNix qualified as CNix
@@ -73,6 +79,22 @@ spec = do
               PushJob.prSkippedPaths = mempty
             }
 
+    it "tracks pending build traces on a push job until marked done" $ do
+      let drv = fromMaybe (panic "bad drv") (parseDerivationBasename "00000000000000000000000000000001-ca.drv")
+          outName = fromMaybe (panic "bad out") (parseOutputName "out")
+          outBase = fromMaybe (panic "bad base") (parseBasename "11111111111111111111111111111111-ca")
+          tk = V3.BuildTraces.TraceKey drv outName
+          chain =
+            BuildTrace.emptyResolvedChain
+              { BuildTrace.rcTraces = Map.singleton tk (BuildTrace (BuildTraceKey drv outName) (BuildTraceValue outBase []))
+              }
+      initPushJob <- PushJob.new (requestFor ["foo"])
+      PushJob.hasPendingTraces initPushJob `shouldBe` False
+      let withChain = PushJob.setBuildTraceChain chain initPushJob
+      PushJob.hasPendingTraces withChain `shouldBe` True
+      let done = PushJob.markBuildTracesDone withChain
+      PushJob.hasPendingTraces done `shouldBe` False
+
     it "marks paths as failed" $
       do
         let request = requestFor ["foo", "bar"]
@@ -114,6 +136,22 @@ spec = do
               PushJob.prPushedPaths = Set.fromList ["foo"],
               PushJob.prSkippedPaths = mempty
             }
+
+    it "tracks pending build traces on a push job until marked done" $ do
+      let drv = fromMaybe (panic "bad drv") (parseDerivationBasename "00000000000000000000000000000001-ca.drv")
+          outName = fromMaybe (panic "bad out") (parseOutputName "out")
+          outBase = fromMaybe (panic "bad base") (parseBasename "11111111111111111111111111111111-ca")
+          tk = V3.BuildTraces.TraceKey drv outName
+          chain =
+            BuildTrace.emptyResolvedChain
+              { BuildTrace.rcTraces = Map.singleton tk (BuildTrace (BuildTraceKey drv outName) (BuildTraceValue outBase []))
+              }
+      initPushJob <- PushJob.new (requestFor ["foo"])
+      PushJob.hasPendingTraces initPushJob `shouldBe` False
+      let withChain = PushJob.setBuildTraceChain chain initPushJob
+      PushJob.hasPendingTraces withChain `shouldBe` True
+      let done = PushJob.markBuildTracesDone withChain
+      PushJob.hasPendingTraces done `shouldBe` False
 
   describe "push manager" $ do
     it "queues push jobs " $ inPushManager $ do
@@ -440,7 +478,8 @@ withPushManagerOnEvent onPushEvent f = do
         pushOptions = defaultPushOptions
         batchOptions = defaultNarinfoQueryOptions
         pushParams = Daemon.Push.newPushParams store clientEnv binaryCache pushSecret pushOptions
-    newPushManagerEnv pushOptions batchOptions pushParams onPushEvent logger >>= f
+    tracker <- Deprecation.newNoticeTracker
+    newPushManagerEnv pushOptions batchOptions pushParams binaryCache "cachix.org" tracker onPushEvent logger >>= f
 
 recordEvents :: TVar [PushEvent] -> OnPushEvent
 recordEvents events _ event = atomically $ modifyTVar' events (event :)

@@ -1,6 +1,6 @@
 module BuildTraceSpec (spec) where
 
-import Cachix.API.V3.BuildTraces (DependencyEntry (..), DependencySource (..), DependencyTarget (..), DependencyTargets (..), Trace (..), TraceKey (..), TraceValue (..))
+import Cachix.API.V3.BuildTraces (DependencyEntry (..), DependencySource (..), DependencyTargets (..), Trace (..), TraceKey (..), TraceValue (..))
 import Cachix.Client.BuildTrace
   ( DrvOutput (..),
     InputDrvNode (..),
@@ -8,7 +8,6 @@ import Cachix.Client.BuildTrace
     ResolvedChain (..),
     computedPlaceholder,
     downstreamPlaceholder,
-    iaHubMinDeps,
     parseATermDrv,
     parseATermDrvBytes,
     planPublishBatches,
@@ -168,8 +167,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
       Map.keysSet (rcTraces chain) `shouldBe` Set.fromList [keyA, keyB, keyC]
       rcRootKeys chain `shouldBe` [keyC]
       rcOutputPaths chain `shouldBe` ["/nix/store/" <> toS (renderBasename outC)]
-      Map.lookup (SourceTrace resC outName) (rcDependencies chain) `shouldBe` Just (Set.singleton (TargetTrace keyB))
-      Map.lookup (SourceTrace resB outName) (rcDependencies chain) `shouldBe` Just (Set.singleton (TargetTrace keyA))
+      Map.lookup (SourceTrace resC outName) (rcDependencies chain) `shouldBe` Just (Set.singleton keyB)
+      Map.lookup (SourceTrace resB outName) (rcDependencies chain) `shouldBe` Just (Set.singleton keyA)
       Map.lookup (SourceTrace resA outName) (rcDependencies chain) `shouldBe` Nothing
 
     it "collapses an intermediate IA bridge (CA -> IA -> CA) into a direct edge" $ do
@@ -206,24 +205,24 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           chain = resolveGraphPure "/nix/store" (lookupDrv drvs) traces ["/nix/store/" <> toS (renderDerivationBasename drvTop)]
       rcWarnings chain `shouldBe` []
       Map.keysSet (rcTraces chain) `shouldBe` Set.fromList [keyA, keyTop]
-      Map.lookup (SourceTrace resTop outName) (rcDependencies chain) `shouldBe` Just (Set.singleton (TargetTrace keyA))
+      Map.lookup (SourceTrace resTop outName) (rcDependencies chain) `shouldBe` Just (Set.singleton keyA)
 
-    it "factors an intermediate IA hub with >= iaHubMinDeps CA deps into a derivation node" $ do
+    it "collapses a multi-dependency intermediate IA bridge directly into its CA consumers" $ do
       let outName = mustOut "out"
           caDrvs =
             [ mustDrv (T.justifyRight 32 '0' (T.pack (show (40 + i))) <> "-ca-" <> T.pack (show i) <> ".drv")
-            | i <- [1 .. iaHubMinDeps]
+            | i <- [1 .. 4 :: Int]
             ]
           caOuts =
             [ mustBase (T.justifyRight 32 '4' (T.pack (show (40 + i))) <> "-ca-" <> T.pack (show i))
-            | i <- [1 .. iaHubMinDeps]
+            | i <- [1 .. 4 :: Int]
             ]
           drvHub = mustDrv "0000000000000000000000000000004a-ia-hub.drv"
           drvTop1 = mustDrv "0000000000000000000000000000004b-ca-top1.drv"
           drvTop2 = mustDrv "0000000000000000000000000000004c-ca-top2.drv"
           outTop1 = mustBase "4444444444444444444444444444444b-ca-top1"
           outTop2 = mustBase "4444444444444444444444444444444c-ca-top2"
-          parsedCas = [caDrv ("ca-" <> T.pack (show i)) [] | i <- [1 .. iaHubMinDeps]]
+          parsedCas = [caDrv ("ca-" <> T.pack (show i)) [] | i <- [1 .. 4 :: Int]]
           parsedHub = deferredIaDrv "ia-hub" caDrvs
           parsedTop1 = caDrv "ca-top1" [drvHub]
           parsedTop2 = caDrv "ca-top2" [drvHub]
@@ -237,7 +236,7 @@ spec = describe "Cachix.Client.BuildTrace" $ do
               | (d, o) <- zip caDrvs caOuts
               ]
           caSrcs = Set.fromList ["/nix/store/" <> toS (renderBasename o) | o <- caOuts]
-          (resHub, detHub) = mustRight $ resolveDerivationInMemory "/nix/store" drvHub parsedHub caPhs caSrcs
+          (_resHub, detHub) = mustRight $ resolveDerivationInMemory "/nix/store" drvHub parsedHub caPhs caSrcs
           hubOutBase = mustJust $ Map.lookup outName detHub
           phHub = downstreamPlaceholder drvHub outName
           fullOutHub = "/nix/store/" <> renderBasename hubOutBase
@@ -266,9 +265,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
                 "/nix/store/" <> toS (renderDerivationBasename drvTop2)
               ]
       rcWarnings chain `shouldBe` []
-      Map.lookup (SourceTrace resTop1 outName) (rcDependencies chain) `shouldBe` Just (Set.singleton (TargetDerivation resHub))
-      Map.lookup (SourceTrace resTop2 outName) (rcDependencies chain) `shouldBe` Just (Set.singleton (TargetDerivation resHub))
-      Map.lookup (SourceDerivation resHub) (rcDependencies chain) `shouldBe` Just (Set.fromList (map TargetTrace caKeys))
+      Map.lookup (SourceTrace resTop1 outName) (rcDependencies chain) `shouldBe` Just (Set.fromList caKeys)
+      Map.lookup (SourceTrace resTop2 outName) (rcDependencies chain) `shouldBe` Just (Set.fromList caKeys)
 
     it "resolves nested dynamic derivations (depth 2) on demand" $ do
       let outName = mustOut "out"
@@ -334,8 +332,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           chain = resolveGraphPure "/nix/store" (lookupDrv drvs) traces ["/nix/store/" <> toS (renderDerivationBasename drvConsumer)]
       rcWarnings chain `shouldBe` []
       Map.keysSet (rcTraces chain) `shouldBe` Set.fromList [keyProd1, keyDyn1, keyDyn2, keyConsumer]
-      Map.lookup (SourceTrace resDyn2 outName) (rcDependencies chain) `shouldBe` Just (Set.fromList [TargetTrace keyProd1, TargetTrace keyDyn1])
-      Map.lookup (SourceTrace resConsumer outName) (rcDependencies chain) `shouldBe` Just (Set.fromList [TargetTrace keyProd1, TargetTrace keyDyn1, TargetTrace keyDyn2])
+      Map.lookup (SourceTrace resDyn2 outName) (rcDependencies chain) `shouldBe` Just (Set.fromList [keyProd1, keyDyn1])
+      Map.lookup (SourceTrace resConsumer outName) (rcDependencies chain) `shouldBe` Just (Set.fromList [keyProd1, keyDyn1, keyDyn2])
 
     it "emits output dependencies for a top-level deferred-IA output depending on CA traces" $ do
       let outName = mustOut "out"
@@ -359,7 +357,7 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           chain = resolveGraphPure "/nix/store" (lookupDrv drvs) traces ["/nix/store/" <> toS (renderDerivationBasename drvRoot)]
       rcWarnings chain `shouldBe` []
       Map.keysSet (rcTraces chain) `shouldBe` Set.singleton keyA
-      Map.lookup (SourceOutput rootOutBase) (rcDependencies chain) `shouldBe` Just (Set.singleton (TargetTrace keyA))
+      Map.lookup (SourceOutput rootOutBase) (rcDependencies chain) `shouldBe` Just (Set.singleton keyA)
 
   describe "Client batching and key resolution" $ do
     it "splits oversized single-source dependency entries across chunks" $ do
@@ -369,8 +367,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
             [ TraceKey (mustDrv (T.justifyRight 32 '0' (T.pack (show i)) <> "-dep.drv")) outName
             | i <- [1 .. 5 :: Int]
             ]
-          chunks = splitDependencies 2 [DependencyEntry parent (DependencyTargets (Just deps) Nothing)]
-      map (sum . map (\DependencyEntry {dependsOn = DependencyTargets {traces = ts, derivations = ds}} -> length (fromMaybe [] ts) + length (fromMaybe [] ds))) chunks
+          chunks = splitDependencies 2 [DependencyEntry parent (DependencyTargets (Just deps))]
+      map (sum . map (\DependencyEntry {dependsOn = DependencyTargets {traces = ts}} -> length (fromMaybe [] ts))) chunks
         `shouldBe` [2, 2, 1]
 
     it "orders trace batches before dependency batches when splitting across multiple requests" $ do
@@ -380,8 +378,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
                 out = mustBase (T.justifyRight 32 '1' (T.pack (show i)) <> "-t")
              in Trace (TraceKey drv outName) (TraceValue out [])
           traces = map mkT [1 .. 300 :: Int]
-          dep = DependencyEntry (SourceTrace (mustDrv "00000000000000000000000000000002-t.drv") outName) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]) Nothing)
-          outDep = DependencyEntry (SourceOutput (mustBase "11111111111111111111111111111111-root")) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]) Nothing)
+          dep = DependencyEntry (SourceTrace (mustDrv "00000000000000000000000000000002-t.drv") outName) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]))
+          outDep = DependencyEntry (SourceOutput (mustBase "11111111111111111111111111111111-root")) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]))
           planned = planPublishBatches traces [dep, outDep]
       length planned `shouldBe` 3
       case planned of

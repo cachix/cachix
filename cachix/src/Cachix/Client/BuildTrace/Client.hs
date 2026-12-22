@@ -22,7 +22,6 @@ import Cachix.API.V3.BuildTraces
   ( BuildTraceBatch,
     BuildTraceOutcome (..),
     DependencyEntry (..),
-    DependencyTarget (..),
     DependencyTargets (..),
     MissingTracesResponse (..),
     Trace (..),
@@ -169,28 +168,24 @@ splitDependencies :: Int -> [DependencyEntry] -> [[DependencyEntry]]
 splitDependencies maxEdges deps =
   packByWeight entryWeight maxEdges expanded
   where
-    entryWeight DependencyEntry {dependsOn = DependencyTargets {traces = mTs, derivations = mDs}} =
-      length (fromMaybe [] mTs) + length (fromMaybe [] mDs)
+    entryWeight DependencyEntry {dependsOn = DependencyTargets {traces = mTs}} =
+      length (fromMaybe [] mTs)
     expanded =
       concatMap
-        ( \DependencyEntry {from, dependsOn = DependencyTargets {traces = mTs, derivations = mDs}} ->
-            let targets =
-                  map TargetTrace (fromMaybe [] mTs)
-                    <> map TargetDerivation (fromMaybe [] mDs)
-             in [ mkDependencyEntry from chunk
-                | chunk <- chunksOf maxEdges targets
-                ]
+        ( \DependencyEntry {from, dependsOn = DependencyTargets {traces = mTs}} ->
+            [ mkDependencyEntry from chunk
+            | chunk <- chunksOf maxEdges (fromMaybe [] mTs)
+            ]
         )
         deps
 
-mkDependencyEntry :: V3.DependencySource -> [DependencyTarget] -> DependencyEntry
+mkDependencyEntry :: V3.DependencySource -> [TraceKey] -> DependencyEntry
 mkDependencyEntry from targets =
   DependencyEntry
     { from,
       dependsOn =
         DependencyTargets
-          { traces = nonEmptyList [k | TargetTrace k <- targets],
-            derivations = nonEmptyList [d | TargetDerivation d <- targets]
+          { traces = nonEmptyList targets
           }
     }
   where

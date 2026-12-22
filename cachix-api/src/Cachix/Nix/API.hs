@@ -10,6 +10,7 @@ module Cachix.Nix.API (API (..)) where
 import Cachix.API (CachixAuth)
 import Cachix.Nix.BuildTrace (BuildTraceFile, BuildTraceValue)
 import Cachix.Nix.StorePath (DerivationBasename)
+import Cachix.Types.Servant (Head)
 import Protolude
 import Servant.API (Capture, Get, Header, Headers, JSON, (:-), (:>))
 
@@ -24,6 +25,17 @@ data API route = API
           :> "build-trace-v2"
           :> Capture "drvPath" DerivationBasename
           :> Capture "outputFile" BuildTraceFile
-          :> Get '[JSON] (Headers '[Header "Cache-Control" Text] BuildTraceValue)
+          :> Header "If-None-Match" Text
+          :> Get '[JSON] (Headers '[Header "ETag" Text, Header "Cache-Control" Text] BuildTraceValue),
+    -- | Check whether a build trace exists without transferring the response body.
+    headBuildTrace ::
+      route
+        :- CachixAuth
+          :> "cache"
+          :> Capture "name" Text
+          :> "build-trace-v2"
+          :> Capture "drvPath" DerivationBasename
+          :> Capture "outputFile" BuildTraceFile
+          :> Head
   }
   deriving (Generic)

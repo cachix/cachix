@@ -1,6 +1,6 @@
 module BuildTraceSpec (spec) where
 
-import Cachix.API.V3.BuildTraces (DependencyEntry (..), DependencySource (..), DependencyTarget (..), Trace (..), TraceKey (..), TraceValue (..))
+import Cachix.API.V3.BuildTraces (DependencyEntry (..), DependencySource (..), DependencyTarget (..), DependencyTargets (..), Trace (..), TraceKey (..), TraceValue (..))
 import Cachix.Client.BuildTrace
   ( DrvOutput (..),
     InputDrvNode (..),
@@ -369,8 +369,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
             [ TraceKey (mustDrv (T.justifyRight 32 '0' (T.pack (show i)) <> "-dep.drv")) outName
             | i <- [1 .. 5 :: Int]
             ]
-          chunks = splitDependencies 2 [DependencyEntry parent (Just deps) Nothing]
-      map (sum . map (\DependencyEntry {traces = ts, derivations = ds} -> length (fromMaybe [] ts) + length (fromMaybe [] ds))) chunks
+          chunks = splitDependencies 2 [DependencyEntry parent (DependencyTargets (Just deps) Nothing)]
+      map (sum . map (\DependencyEntry {dependsOn = DependencyTargets {traces = ts, derivations = ds}} -> length (fromMaybe [] ts) + length (fromMaybe [] ds))) chunks
         `shouldBe` [2, 2, 1]
 
     it "orders trace batches before dependency batches when splitting across multiple requests" $ do
@@ -380,8 +380,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
                 out = mustBase (T.justifyRight 32 '1' (T.pack (show i)) <> "-t")
              in Trace (TraceKey drv outName) (TraceValue out [])
           traces = map mkT [1 .. 300 :: Int]
-          dep = DependencyEntry (SourceTrace (mustDrv "00000000000000000000000000000002-t.drv") outName) (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]) Nothing
-          outDep = DependencyEntry (SourceOutput (mustBase "11111111111111111111111111111111-root")) (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]) Nothing
+          dep = DependencyEntry (SourceTrace (mustDrv "00000000000000000000000000000002-t.drv") outName) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]) Nothing)
+          outDep = DependencyEntry (SourceOutput (mustBase "11111111111111111111111111111111-root")) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]) Nothing)
           planned = planPublishBatches traces [dep, outDep]
       length planned `shouldBe` 3
       case planned of

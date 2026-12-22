@@ -23,6 +23,7 @@ import Cachix.API.V3.BuildTraces
     BuildTraceOutcome (..),
     DependencyEntry (..),
     DependencyTarget (..),
+    DependencyTargets (..),
     MissingTracesResponse (..),
     Trace (..),
     TraceKey (..),
@@ -97,7 +98,7 @@ signBuildTrace kn (SigningKey sk) (BuildTrace k (BuildTraceValue out _)) =
       sigBytes = unSignature (dsign sk fp)
    in TraceSignature kn <$> makeSignatureBytes sigBytes
 
--- | Query @POST \/api\/v1\/cache\/{cache}\/build-traces\/missing@ in chunks.
+-- | Query @POST \/api\/v3-alpha\/cache\/{cache}\/build-traces\/missing@ in chunks.
 -- Returns the missing key set along with any transport/API warnings (falling
 -- back to treating a failed chunk as missing so publishing still proceeds).
 queryMissingBuildTraces ::
@@ -167,11 +168,11 @@ splitDependencies :: Int -> [DependencyEntry] -> [[DependencyEntry]]
 splitDependencies maxEdges deps =
   packByWeight entryWeight maxEdges expanded
   where
-    entryWeight DependencyEntry {traces = mTs, derivations = mDs} =
+    entryWeight DependencyEntry {dependsOn = DependencyTargets {traces = mTs, derivations = mDs}} =
       length (fromMaybe [] mTs) + length (fromMaybe [] mDs)
     expanded =
       concatMap
-        ( \DependencyEntry {from, traces = mTs, derivations = mDs} ->
+        ( \DependencyEntry {from, dependsOn = DependencyTargets {traces = mTs, derivations = mDs}} ->
             let targets =
                   map TargetTrace (fromMaybe [] mTs)
                     <> map TargetDerivation (fromMaybe [] mDs)
@@ -185,8 +186,11 @@ mkDependencyEntry :: V3.DependencySource -> [DependencyTarget] -> DependencyEntr
 mkDependencyEntry from targets =
   DependencyEntry
     { from,
-      traces = nonEmptyList [k | TargetTrace k <- targets],
-      derivations = nonEmptyList [d | TargetDerivation d <- targets]
+      dependsOn =
+        DependencyTargets
+          { traces = nonEmptyList [k | TargetTrace k <- targets],
+            derivations = nonEmptyList [d | TargetDerivation d <- targets]
+          }
     }
   where
     nonEmptyList [] = Nothing

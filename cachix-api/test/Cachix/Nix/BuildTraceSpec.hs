@@ -156,8 +156,10 @@ spec = do
     it "has the route build-trace-v2/<drvBaseName>/<outputName>.doi" $ do
       let drv = StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
           file = BuildTraceFile <$> StorePath.parseOutputName "out"
-          link = fieldLink Nix.getBuildTrace "mycache" <$> drv <*> file
-      (toUrlPiece <$> link) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
+          getLink = fieldLink Nix.getBuildTrace "mycache" <$> drv <*> file
+          headLink = fieldLink Nix.headBuildTrace "mycache" <$> drv <*> file
+      (toUrlPiece <$> getLink) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
+      (toUrlPiece <$> headLink) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
 
     it "parses and renders <output>.doi" $ do
       (StorePath.renderOutputName . buildTraceFileOutput <$> parseFile "out.doi") `shouldBe` Right "out"

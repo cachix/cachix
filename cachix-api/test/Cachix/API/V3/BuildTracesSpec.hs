@@ -24,12 +24,17 @@ spec = do
         request traceValue = "{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":" <> traceValue <> "}]}"
         decodeRequest = eitherDecode @PublishRequest
 
-    it "rejects a build trace without signatures, as Nix does" $
-      decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}") `shouldSatisfy` isLeft
+    it "defaults omitted signatures to an empty list" $
+      (map (signaturesOf . (\Trace {value} -> value)) . fromMaybe [] . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}"))
+        `shouldBe` Right [[]]
 
     it "accepts an empty list of signatures" $
-      (map (signaturesOf . (\Trace {value} -> value)) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
+      (map (signaturesOf . (\Trace {value} -> value)) . fromMaybe [] . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
         `shouldBe` Right [[]]
+
+    it "allows omitting build_traces for dependency-only requests" $
+      (decodeRequest "{\"dependencies\":[]}" <&> (\PublishRequest {buildTraces, dependencies} -> (buildTraces, dependencies)))
+        `shouldBe` Right (Nothing, Just [])
 
   describe "BuildTraceBatch" $ do
     let sample output out = Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv" <*> StorePath.parseOutputName output) <*> (TraceValue <$> StorePath.parseBasename ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-" <> out) <*> pure [])
@@ -73,9 +78,9 @@ spec = do
           srcB = SourceTrace drvB outName
           srcH = SourceDerivation drvH
           srcI = SourceOutput outI
-          entryB = DependencyEntry srcB (Just [keyA]) (Just [drvH])
-          entryH = DependencyEntry srcH (Just [keyA]) Nothing
-          entryI = DependencyEntry srcI (Just [keyB]) (Just [drvH])
+          entryB = DependencyEntry srcB (DependencyTargets (Just [keyA]) (Just [drvH]))
+          entryH = DependencyEntry srcH (DependencyTargets (Just [keyA]) Nothing)
+          entryI = DependencyEntry srcI (DependencyTargets (Just [keyB]) (Just [drvH]))
       -- Valid DAG edges for trace, derivation, and output sources
       case makeBuildTraceBatchWithDeps [] [entryB, entryH, entryI] of
         Left errs -> expectationFailure (show errs)
@@ -84,22 +89,24 @@ spec = do
           (eitherDecode @PublishRequest (encode batch) <&> (\PublishRequest {dependencies} -> dependencies))
             `shouldBe` Right (Just [entryB, entryH, entryI])
       -- Self-loops rejected (both trace and derivation)
-      makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (Just [keyA]) Nothing]
+      makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyA]) Nothing)]
         `shouldBe` Left (pure (SelfDependency srcA 0 0))
-      makeBuildTraceBatchWithDeps [] [DependencyEntry srcH Nothing (Just [drvH])]
+      makeBuildTraceBatchWithDeps [] [DependencyEntry srcH (DependencyTargets Nothing (Just [drvH]))]
         `shouldBe` Left (pure (SelfDependency srcH 0 0))
       -- 2-node trace cycle rejected
-      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (Just [keyB]) Nothing, DependencyEntry srcB (Just [keyA]) Nothing] of
+      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyB]) Nothing), DependencyEntry srcB (DependencyTargets (Just [keyA]) Nothing)] of
         Left (DependencyCycle _ :| []) -> pure ()
         other -> expectationFailure ("expected cycle error, got: " <> show other)
       -- Cross-kind cycle (trace -> derivation -> trace) rejected
-      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA Nothing (Just [drvH]), DependencyEntry srcH (Just [keyA]) Nothing] of
+      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets Nothing (Just [drvH])), DependencyEntry srcH (DependencyTargets (Just [keyA]) Nothing)] of
         Left (DependencyCycle _ :| []) -> pure ()
         other -> expectationFailure ("expected cross-kind cycle error, got: " <> show other)
-      -- Same drv_hash with different drv_path suffix rejected as ConflictingOutputs
+      -- Same drv_hash with different drv_path suffix rejected as ConflictingDerivationPath
       let sameHash1 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
           sameHash2 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-b.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
-      makeBuildTraceBatch [sameHash1, sameHash2] `shouldSatisfy` isLeft
+      case makeBuildTraceBatch [sameHash1, sameHash2] of
+        Left (ConflictingDerivationPath _ 0 1 :| []) -> pure ()
+        other -> expectationFailure ("expected ConflictingDerivationPath, got: " <> show other)
 
   describe "MissingTracesBatch" $ do
     it "deduplicates keys and enforces the limit" $ do
@@ -121,7 +128,7 @@ spec = do
         stored output = withOutcome output "stored"
         rejected errors = "{" <> keyJson "out" <> ",\"outcome\":\"rejected\",\"errors\":[" <> BSL.intercalate "," errors <> "]}"
         failure code fields = "{\"code\":\"" <> code <> "\",\"message\":\"Text.\"" <> fields <> "}"
-        response results = "[" <> BSL.intercalate "," results <> "]"
+        response results = "{\"results\":[" <> BSL.intercalate "," results <> "]}"
         batchOf outputs = makeBuildTraceBatch $ catMaybes [Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv" <*> StorePath.parseOutputName output) <*> (TraceValue <$> StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo" <*> pure []) | output <- outputs]
         outcomes outputs json = do
           batch <- first (\(problem :| _) -> renderBatchError problem) (batchOf outputs)
@@ -146,7 +153,7 @@ spec = do
       make OutcomeStored `shouldBe` Just (response [stored "out"])
       make (OutcomeUnknown "deferred") `shouldBe` Just (response [withOutcome "out" "deferred"])
       make (OutcomeRejected (Known InvalidSignature :| [Unknown RawError {code = "other", message = "Text.", fields = Map.singleton "since" (Number 3)}]))
-        `shouldBe` Just ("[{\"errors\":[{\"code\":\"invalid_signature\",\"message\":" <> message InvalidSignature <> "},{\"code\":\"other\",\"message\":\"Text.\",\"since\":3}]," <> keyJson "out" <> ",\"outcome\":\"rejected\"}]")
+        `shouldBe` Just ("{\"results\":[{\"errors\":[{\"code\":\"invalid_signature\",\"message\":" <> message InvalidSignature <> "},{\"code\":\"other\",\"message\":\"Text.\",\"since\":3}]," <> keyJson "out" <> ",\"outcome\":\"rejected\"}]}")
 
     it "treats only stored as stored" $
       map isStored [OutcomeStored, OutcomeRejected (pure (Known InvalidSignature)), OutcomeUnknown "deferred"] `shouldBe` [True, False, False]

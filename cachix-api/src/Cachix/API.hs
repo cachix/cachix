@@ -40,6 +40,15 @@ data BinaryCacheAPI route = BinaryCacheAPI
           :> Capture "name" Text
           :> "nix-cache-info"
           :> Get '[XNixCacheInfo, JSON] NixCacheInfo.NixCacheInfo,
+    -- Listed before 'narinfo' so servant-server dispatches HEAD requests to
+    -- 'narinfoHead' instead of matching GET's automatic GET/HEAD fallback.
+    narinfoHead ::
+      route
+        :- CachixAuth
+          :> "cache"
+          :> Capture "name" Text
+          :> Capture "narinfohash" NarInfoHash.NarInfoHash
+          :> Head,
     -- Hydra: src/lib/Hydra/View/NARInfo.pm
     narinfo ::
       route
@@ -49,13 +58,6 @@ data BinaryCacheAPI route = BinaryCacheAPI
           :> Capture "narinfohash" NarInfoHash.NarInfoHash
           :> Header "If-None-Match" Text
           :> Get '[XNixNarInfo, JSON] (Headers '[Header "ETag" Text, Header "Cache-Control" Text] NarInfo.CachixNarInfo),
-    narinfoHead ::
-      route
-        :- CachixAuth
-          :> "cache"
-          :> Capture "name" Text
-          :> Capture "narinfohash" NarInfoHash.NarInfoHash
-          :> Head,
     -- Hydra: src/lib/Hydra/View/NixNAR.pm
     nar ::
       route

@@ -40,7 +40,6 @@ module Cachix.Client.BuildTrace
     ResolveEnv (..),
     resolveGraphM,
     resolveGraphPure,
-    iaHubMinDeps,
     splitDependencies,
     planPublishBatches,
   )

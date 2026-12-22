@@ -66,41 +66,32 @@ spec = do
       (encode <$> makeBuildTraceBatch [signedBy "cache-1" trace | trace <- samples [("out", "a")]])
         `shouldBe` Right ("{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[{\"key_name\":\"cache-1\",\"sig\":\"" <> BSL.replicate 86 65 <> "==\"}]}}]}")
 
-    it "validates and encodes trace, derivation, and output dependencies" $ do
+    it "validates and encodes trace and output dependencies" $ do
       let drvA = fromMaybe (panic "bad drvA") $ StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv"
           drvB = fromMaybe (panic "bad drvB") $ StorePath.parseDerivationBasename "00000000000000000000000000000002-b.drv"
-          drvH = fromMaybe (panic "bad drvH") $ StorePath.parseDerivationBasename "00000000000000000000000000000004-hub.drv"
           outName = fromMaybe (panic "bad out") $ StorePath.parseOutputName "out"
           keyA = TraceKey drvA outName
           keyB = TraceKey drvB outName
           outI = fromMaybe (panic "bad outI") $ StorePath.parseBasename "00000000000000000000000000000003-ia-app"
           srcA = SourceTrace drvA outName
           srcB = SourceTrace drvB outName
-          srcH = SourceDerivation drvH
           srcI = SourceOutput outI
-          entryB = DependencyEntry srcB (DependencyTargets (Just [keyA]) (Just [drvH]))
-          entryH = DependencyEntry srcH (DependencyTargets (Just [keyA]) Nothing)
-          entryI = DependencyEntry srcI (DependencyTargets (Just [keyB]) (Just [drvH]))
-      -- Valid DAG edges for trace, derivation, and output sources
-      case makeBuildTraceBatchWithDeps [] [entryB, entryH, entryI] of
+          entryB = DependencyEntry srcB (DependencyTargets (Just [keyA]))
+          entryI = DependencyEntry srcI (DependencyTargets (Just [keyB]))
+      -- Valid DAG edges for trace and output sources
+      case makeBuildTraceBatchWithDeps [] [entryB, entryI] of
         Left errs -> expectationFailure (show errs)
         Right batch -> do
-          buildTraceBatchDependencies batch `shouldBe` [entryB, entryH, entryI]
+          buildTraceBatchDependencies batch `shouldBe` [entryB, entryI]
           (eitherDecode @PublishRequest (encode batch) <&> (\PublishRequest {dependencies} -> dependencies))
-            `shouldBe` Right (Just [entryB, entryH, entryI])
-      -- Self-loops rejected (both trace and derivation)
-      makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyA]) Nothing)]
+            `shouldBe` Right (Just [entryB, entryI])
+      -- Self-loops rejected
+      makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyA]))]
         `shouldBe` Left (pure (SelfDependency srcA 0 0))
-      makeBuildTraceBatchWithDeps [] [DependencyEntry srcH (DependencyTargets Nothing (Just [drvH]))]
-        `shouldBe` Left (pure (SelfDependency srcH 0 0))
       -- 2-node trace cycle rejected
-      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyB]) Nothing), DependencyEntry srcB (DependencyTargets (Just [keyA]) Nothing)] of
+      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyB])), DependencyEntry srcB (DependencyTargets (Just [keyA]))] of
         Left (DependencyCycle _ :| []) -> pure ()
         other -> expectationFailure ("expected cycle error, got: " <> show other)
-      -- Cross-kind cycle (trace -> derivation -> trace) rejected
-      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets Nothing (Just [drvH])), DependencyEntry srcH (DependencyTargets (Just [keyA]) Nothing)] of
-        Left (DependencyCycle _ :| []) -> pure ()
-        other -> expectationFailure ("expected cross-kind cycle error, got: " <> show other)
       -- Same drv_hash with different drv_path suffix rejected as ConflictingDerivationPath
       let sameHash1 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
           sameHash2 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-b.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])

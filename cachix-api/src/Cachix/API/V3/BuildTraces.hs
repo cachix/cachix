@@ -45,7 +45,6 @@ module Cachix.API.V3.BuildTraces
     TraceValue (..),
     TraceSignature (..),
     DependencySource (..),
-    DependencyTarget (..),
     DependencyTargets (..),
     DependencyEntry (..),
     dependencySourceOptions,
@@ -172,11 +171,9 @@ data PublishResponse = PublishResponse
 -- Encodes as a tagged JSON object using @kind@:
 --
 -- * @{"kind": "trace", "drv_path": "...", "output_name": "out"}@
--- * @{"kind": "derivation", "drv_path": "..."}@
 -- * @{"kind": "output", "out_path": "..."}@
 data DependencySource
   = SourceTrace {drvPath :: DerivationBasename, outputName :: OutputName}
-  | SourceDerivation {drvPath :: DerivationBasename}
   | SourceOutput {outPath :: Basename}
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
@@ -189,7 +186,6 @@ dependencySourceOptions =
     { sumEncoding = TaggedObject "kind" "contents",
       constructorTagModifier = \case
         "SourceTrace" -> "trace"
-        "SourceDerivation" -> "derivation"
         "SourceOutput" -> "output"
         other -> camelTo2 '_' other,
       allNullaryToStringTag = False,
@@ -202,25 +198,16 @@ instance ToJSON DependencySource where
 instance FromJSON DependencySource where
   parseJSON = genericParseJSON dependencySourceOptions
 
--- | A target node of a dependency edge (a CA build trace or an intermediate
--- IA derivation).
-data DependencyTarget
-  = TargetTrace TraceKey
-  | TargetDerivation DerivationBasename
-  deriving stock (Eq, Ord, Show, Generic)
-  deriving anyclass (NFData)
-
--- | The direct dependency targets of a source node, grouped by target kind.
+-- | The direct dependency targets of a source node.
 data DependencyTargets = DependencyTargets
-  { traces :: Maybe [TraceKey],
-    derivations :: Maybe [DerivationBasename]
+  { traces :: Maybe [TraceKey]
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
   deriving (ToJSON, FromJSON) via Wire DependencyTargets
 
--- | Direct 1-hop dependencies from a build trace, intermediate derivation, or
--- cached store output to build traces and\/or intermediate derivations.
+-- | Direct 1-hop dependencies from a build trace or cached store output to
+-- build traces.
 data DependencyEntry = DependencyEntry
   { from :: DependencySource,
     dependsOn :: DependencyTargets
@@ -308,13 +295,7 @@ renderKey TraceKey {drvPath, outputName} = renderDerivationBasename drvPath <> "
 renderDependencySource :: DependencySource -> Text
 renderDependencySource = \case
   SourceTrace {drvPath, outputName} -> renderKey (TraceKey drvPath outputName)
-  SourceDerivation {drvPath} -> renderDerivationBasename drvPath
   SourceOutput {outPath} -> renderBasename outPath
-
-renderDependencyTarget :: DependencyTarget -> Text
-renderDependencyTarget = \case
-  TargetTrace key -> renderKey key
-  TargetDerivation drvPath -> renderDerivationBasename drvPath
 
 -- | The signatures of a build trace.
 signaturesOf :: TraceValue -> [TraceSignature]
@@ -331,7 +312,7 @@ signaturesOf TraceValue {signatures} = signatures
 -- 'makeBuildTraceBatchWithDeps'.
 data BuildTraceBatch = BuildTraceBatch
   { batchTraces :: Map TraceKey TraceValue,
-    batchDependencies :: Map DependencySource (Set DependencyTarget)
+    batchDependencies :: Map DependencySource (Set TraceKey)
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
@@ -362,16 +343,14 @@ data BatchError
     TooManyDependencies Natural
   | -- | A dependency entry lists its own source node as a target. Fields are
     -- the source node, entry index in @dependencies@, and target index within
-    -- @depends_on.traces@ (for 'SourceTrace') or @depends_on.derivations@ (for
-    -- 'SourceDerivation').
+    -- @depends_on.traces@.
     SelfDependency DependencySource Natural Natural
   | -- | The @dependencies@ in this batch contain a cycle.
-    DependencyCycle (NonEmpty DependencyTarget)
+    DependencyCycle (NonEmpty TraceKey)
   deriving stock (Eq, Show)
 
 data NodeHashKey
   = HashTrace StorePathHashPart OutputName
-  | HashDerivation StorePathHashPart
   | HashOutput StorePathHashPart
   deriving stock (Eq, Ord)
 
@@ -392,18 +371,14 @@ mergeBuildTracesWithDeps traces deps =
     sourceHashKey :: DependencySource -> NodeHashKey
     sourceHashKey = \case
       SourceTrace {drvPath, outputName} -> HashTrace (derivationBasenameHash drvPath) outputName
-      SourceDerivation {drvPath} -> HashDerivation (derivationBasenameHash drvPath)
       SourceOutput {outPath} -> HashOutput (basenameHash outPath)
 
-    targetHashKey :: DependencyTarget -> NodeHashKey
-    targetHashKey = \case
-      TargetTrace TraceKey {drvPath, outputName} -> HashTrace (derivationBasenameHash drvPath) outputName
-      TargetDerivation drvPath -> HashDerivation (derivationBasenameHash drvPath)
+    targetHashKey :: TraceKey -> NodeHashKey
+    targetHashKey TraceKey {drvPath, outputName} = HashTrace (derivationBasenameHash drvPath) outputName
 
-    sourceAsTarget :: DependencySource -> Maybe DependencyTarget
+    sourceAsTarget :: DependencySource -> Maybe TraceKey
     sourceAsTarget = \case
-      SourceTrace {drvPath, outputName} -> Just (TargetTrace (TraceKey drvPath outputName))
-      SourceDerivation {drvPath} -> Just (TargetDerivation drvPath)
+      SourceTrace {drvPath, outputName} -> Just (TraceKey drvPath outputName)
       SourceOutput {} -> Nothing
 
     -- Keyed by (drv_hash, output_name) to match the database unique constraint.
@@ -444,29 +419,22 @@ mergeBuildTracesWithDeps traces deps =
             SourceTrace {} ->
               [ SelfDependency from entryIdx depIdx
               | (depIdx, child) <- zip [0 ..] (fromMaybe [] mTraces),
-                sourceHashKey from == targetHashKey (TargetTrace child)
-              ]
-            SourceDerivation {} ->
-              [ SelfDependency from entryIdx depIdx
-              | (depIdx, child) <- zip [0 ..] (fromMaybe [] mDrvs),
-                sourceHashKey from == targetHashKey (TargetDerivation child)
+                sourceHashKey from == targetHashKey child
               ]
             SourceOutput {} -> []
-        | (entryIdx, DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces, derivations = mDrvs}}) <- zip [0 ..] deps
+        | (entryIdx, DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces}}) <- zip [0 ..] deps
         ]
 
     -- Group dependencies by canonical NodeHashKey, preserving the first source
     -- and deduplicating targets by canonical NodeHashKey as well.
-    depGroups :: Map NodeHashKey (DependencySource, Map NodeHashKey DependencyTarget)
+    depGroups :: Map NodeHashKey (DependencySource, Map NodeHashKey TraceKey)
     depGroups =
       Map.filter (not . Map.null . snd) $
         foldl' addGroup Map.empty deps
       where
-        addGroup acc DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces, derivations = mDrvs}} =
+        addGroup acc DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces}} =
           let pHash = sourceHashKey from
-              allTargets =
-                map TargetTrace (fromMaybe [] mTraces)
-                  <> map TargetDerivation (fromMaybe [] mDrvs)
+              allTargets = fromMaybe [] mTraces
               childMap = Map.fromList [(targetHashKey t, t) | t <- allTargets, targetHashKey t /= pHash]
            in Map.insertWith
                 (\(_, cNew) (pOld, cOld) -> (pOld, Map.union cOld cNew))
@@ -517,7 +485,7 @@ renderBatchError = \case
   TooManySignatures key _ _ -> "Too many signatures for build trace " <> renderKey key <> ": a build trace can have at most " <> show maxSignaturesPerBuildTrace
   TooManyDependencies _ -> "Too many dependency edges: a request can have at most " <> show maxDependencyEdgesPerBatch
   SelfDependency src _ _ -> "Dependency source " <> renderDependencySource src <> " cannot depend on itself"
-  DependencyCycle nodes -> "Build trace dependencies contain a cycle involving " <> Text.intercalate ", " (map renderDependencyTarget (toList nodes))
+  DependencyCycle nodes -> "Build trace dependencies contain a cycle involving " <> Text.intercalate ", " (map renderKey (toList nodes))
 
 -- | The build traces in the batch, sorted by key.
 buildTraceBatchEntries :: BuildTraceBatch -> [Trace]
@@ -530,8 +498,7 @@ buildTraceBatchDependencies BuildTraceBatch {batchDependencies} =
       { from = parent,
         dependsOn =
           DependencyTargets
-            { traces = nonEmptyList [k | TargetTrace k <- Set.toAscList children],
-              derivations = nonEmptyList [d | TargetDerivation d <- Set.toAscList children]
+            { traces = nonEmptyList (Set.toAscList children)
             }
       }
   | (parent, children) <- Map.toAscList batchDependencies

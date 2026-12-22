@@ -1,15 +1,13 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 
 -- | Pure / effect-polymorphic bottom-up derivation graph resolver for build
--- trace chains, intermediate IA derivation hubs, and arbitrarily nested
--- dynamic derivations.
+-- trace chains and arbitrarily nested dynamic derivations.
 module Cachix.Client.BuildTrace.Graph
   ( -- * Resolved chain & warnings
     ResolvedChain (..),
     emptyResolvedChain,
     ResolveWarning (..),
     renderResolveWarning,
-    iaHubMinDeps,
 
     -- * Effect-polymorphic resolution core
     ResolveEnv (..),
@@ -18,7 +16,7 @@ module Cachix.Client.BuildTrace.Graph
   )
 where
 
-import Cachix.API.V3.BuildTraces (DependencySource (..), DependencyTarget (..), TraceKey (..))
+import Cachix.API.V3.BuildTraces (DependencySource (..), TraceKey (..))
 import Cachix.Client.BuildTrace.ATerm
   ( InputDrvNode (..),
     ParsedDrv (..),
@@ -74,17 +72,11 @@ renderResolveWarning = \case
   AbsentLocalDeriver fp drvFp ->
     toS fp <> ": deriver " <> toS drvFp <> " is absent locally; transitive build-time traces require the .drv"
 
--- | Minimum number of distinct CA/derivation dependencies for an intermediate
--- IA derivation to be emitted as a shared @derivation@ node rather than
--- collapsed directly into its consumers.
-iaHubMinDeps :: Int
-iaHubMinDeps = 4
-
--- | Resolved build traces, 1-hop dependency edges (from traces, intermediate
--- IA derivations, and deferred-IA outputs), and top-level outputs.
+-- | Resolved build traces, 1-hop dependency edges (from traces and deferred-IA
+-- outputs to build traces), and top-level outputs.
 data ResolvedChain = ResolvedChain
   { rcTraces :: Map TraceKey BuildTrace,
-    rcDependencies :: Map DependencySource (Set DependencyTarget),
+    rcDependencies :: Map DependencySource (Set TraceKey),
     rcOutputPaths :: [FilePath],
     rcRootKeys :: [TraceKey],
     rcWarnings :: [ResolveWarning]
@@ -105,9 +97,9 @@ data ResolveEnv m = ResolveEnv
   }
 
 data GraphState = GraphState
-  { gsMemo :: Map FilePath (DerivationBasename, Map OutputName (Maybe Basename, Set DependencyTarget)),
+  { gsMemo :: Map FilePath (DerivationBasename, Map OutputName (Maybe Basename, Set TraceKey)),
     gsTraces :: Map TraceKey BuildTrace,
-    gsDeps :: Map DependencySource (Set DependencyTarget),
+    gsDeps :: Map DependencySource (Set TraceKey),
     gsWarnings :: [ResolveWarning]
   }
 
@@ -116,8 +108,8 @@ data GraphState = GraphState
 -- Walks unresolved @.drv@ DAGs (including arbitrarily nested dynamic
 -- derivations and already-resolved @.drv@ files via 'envLookupResolvedInputDrvs'),
 -- resolves each derivation in memory, queries local build traces on demand by
--- resolved key, collapses small IA wrappers, and factors larger IA hubs into
--- first-class @derivation@ dependency nodes.
+-- resolved key, and collapses intermediate IA derivations directly into
+-- trace-to-trace (and deferred-IA output-to-trace) dependency edges.
 resolveGraphM :: forall m. (Monad m) => ResolveEnv m -> [FilePath] -> m ResolvedChain
 resolveGraphM env rootDrvPaths = do
   let initState = GraphState Map.empty Map.empty Map.empty []
@@ -162,7 +154,7 @@ resolveGraphM env rootDrvPaths = do
 
     resolveDrvNode ::
       FilePath ->
-      StateT GraphState m (Maybe (DerivationBasename, Map OutputName (Maybe Basename, Set DependencyTarget)))
+      StateT GraphState m (Maybe (DerivationBasename, Map OutputName (Maybe Basename, Set TraceKey)))
     resolveDrvNode drvPath = do
       memo <- gets gsMemo
       case Map.lookup drvPath memo of
@@ -208,21 +200,16 @@ resolveGraphM env rootDrvPaths = do
                               outBase = outPath tv
                           recordTrace tk bt
                           addDeps (SourceTrace resolvedDrv outName) childDeps
-                          pure (outName, (Just outBase, Set.singleton (TargetTrace tk)))
+                          pure (outName, (Just outBase, Set.singleton tk))
                         Nothing ->
-                          if Set.size childDeps >= iaHubMinDeps
-                            then do
-                              addDeps (SourceDerivation resolvedDrv) childDeps
-                              pure (outName, (Map.lookup outName detOuts, Set.singleton (TargetDerivation resolvedDrv)))
-                            else
-                              pure (outName, (Map.lookup outName detOuts, childDeps))
+                          pure (outName, (Map.lookup outName detOuts, childDeps))
                     let result = (resolvedDrv, Map.fromList outEntries)
                     modify' $ \st -> st {gsMemo = Map.insert drvPath result (gsMemo st)}
                     pure (Just result)
 
     resolveInputDrvs ::
       [(FilePath, InputDrvNode)] ->
-      StateT GraphState m (Map Text Text, Set FilePath, Set DependencyTarget)
+      StateT GraphState m (Map Text Text, Set FilePath, Set TraceKey)
     resolveInputDrvs = foldM step (Map.empty, Set.empty, Set.empty)
       where
         step acc (depPath, node) = do
@@ -236,11 +223,11 @@ resolveGraphM env rootDrvPaths = do
     -- derivation children (InputDrvNode trees of any depth).
     resolveNodeOutputs ::
       (OutputName -> Text) ->
-      Map OutputName (Maybe Basename, Set DependencyTarget) ->
-      Set DependencyTarget ->
+      Map OutputName (Maybe Basename, Set TraceKey) ->
+      Set TraceKey ->
       InputDrvNode ->
-      (Map Text Text, Set FilePath, Set DependencyTarget) ->
-      StateT GraphState m (Map Text Text, Set FilePath, Set DependencyTarget)
+      (Map Text Text, Set FilePath, Set TraceKey) ->
+      StateT GraphState m (Map Text Text, Set FilePath, Set TraceKey)
     resolveNodeOutputs mkPlaceholder outsMap producerDeps node (phs, srcs, deps) = do
       let (phs1, srcs1, deps1) =
             foldl'
@@ -299,11 +286,9 @@ resolveGraphM env rootDrvPaths = do
             modify' $ \st ->
               st {gsDeps = Map.insertWith Set.union source filtered (gsDeps st)}
 
-    isSelfEdge :: DependencySource -> DependencyTarget -> Bool
-    isSelfEdge (SourceTrace d1 o1) (TargetTrace (TraceKey d2 o2)) =
+    isSelfEdge :: DependencySource -> TraceKey -> Bool
+    isSelfEdge (SourceTrace d1 o1) (TraceKey d2 o2) =
       derivationBasenameHash d1 == derivationBasenameHash d2 && o1 == o2
-    isSelfEdge (SourceDerivation d1) (TargetDerivation d2) =
-      derivationBasenameHash d1 == derivationBasenameHash d2
     isSelfEdge _ _ = False
 
     addWarn msg =

@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- #745: `cachix push` no longer says that all store paths are already on Cachix when some may only be in an upstream cache
 - `cachix push` and `cachix import` now upload the content address (`CA`) of fixed-output and content-addressed paths (#740).
 - #413: `cachix use` no longer drops or overrides substituters and public keys configured elsewhere, and now leaves substituters/public keys it didn't write untouched instead of sweeping them into the fragment
 - migration only claims inline lines that match the exact shape older versions wrote: both the `substituters` and `trusted-public-keys` lines present, each led by the `cache.nixos.org` default. A lone marker-led line (a shape users write by hand to override defaults) and lines that merely mention the default stay put. The default is restated in the fragment so setups overriding `substituters` at another level keep `cache.nixos.org` reachable.

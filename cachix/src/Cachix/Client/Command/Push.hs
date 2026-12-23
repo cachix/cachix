@@ -2,6 +2,7 @@
 
 module Cachix.Client.Command.Push
   ( push,
+    pushSummary,
     pushStrategy,
     withPushParams,
     withPushParams',
@@ -68,10 +69,16 @@ push env opts name cliPaths = do
         (mapConcurrentlyBounded (numJobs opts))
         pushParams
         validPaths
-    case (length inputStorePaths, length pushedPaths) of
-      (0, _) -> putErrText "Nothing to push."
-      (_, 0) -> putErrText "Nothing to push - all store paths are already on Cachix."
-      _ -> putErrText "\nAll done."
+    putErrText $ pushSummary (length inputStorePaths) (length pushedPaths)
+
+-- | The message printed once @cachix push@ is done.
+--
+-- The server doesn't report a path as missing when an upstream cache of the
+-- binary cache has it, so such a path is skipped without being on Cachix.
+pushSummary :: Int -> Int -> Text
+pushSummary 0 _ = "Nothing to push."
+pushSummary _ 0 = "Nothing to push - all store paths are already on Cachix or an upstream cache."
+pushSummary _ _ = "\nAll done."
 
 pushStrategy :: Store -> Maybe Token -> PushOptions -> Text -> BinaryCache.CompressionMethod -> StorePath -> PushStrategy IO ()
 pushStrategy store authToken opts name compressionMethod storePath =

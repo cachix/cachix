@@ -3,6 +3,7 @@
 
 module PushSpec where
 
+import Cachix.Client.Command.Push (pushSummary)
 import Cachix.Client.Env qualified as Env
 import Cachix.Client.OptionsParser (defaultPushOptions)
 import Cachix.Client.Push
@@ -33,6 +34,10 @@ C.verbatim "typedef nix::ref<nix::Store> refStore;"
 
 spec :: Spec
 spec = beforeAll_ CNix.init $ describe "Push" $ do
+  describe "pushSummary" $
+    it "doesn't claim that skipped paths are all on Cachix" $
+      pushSummary 1 0 `shouldBe` "Nothing to push - all store paths are already on Cachix or an upstream cache."
+
   describe "newPathInfoFromStorePath" $
     it "reads the content address of a fixed-output path" $
       withTempStore $ \store -> do

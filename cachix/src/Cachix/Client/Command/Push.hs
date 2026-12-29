@@ -19,12 +19,13 @@ import Cachix.Client.Env (Env (..))
 import Cachix.Client.Exception (CachixException (..))
 import Cachix.Client.HumanSize (humanSize)
 import Cachix.Client.OptionsParser as Options (PushOptions (..))
+import Cachix.Client.Progress qualified as Progress
 import Cachix.Client.Push as Push
 import Cachix.Client.Retry (retryClientM)
 import Cachix.Client.SecretSpec qualified as SecretSpec
 import Cachix.Client.Secrets
 import Cachix.Client.Servant
-import Cachix.Client.Terminal (useInteractiveProgress)
+import Cachix.Client.Terminal (useInteractiveProgressForHandles)
 import Cachix.Types.BinaryCache (BinaryCacheName)
 import Cachix.Types.BinaryCache qualified as BinaryCache
 import Control.Exception.Safe (throwM)
@@ -42,7 +43,6 @@ import Servant.Auth ()
 import Servant.Auth.Client
 import Servant.Client.Streaming
 import Servant.Conduit ()
-import System.Console.AsciiProgress
 import System.Console.Pretty
 import System.Environment (lookupEnv)
 import System.IO (hIsTerminalDevice)
@@ -60,18 +60,19 @@ push env opts name cliPaths = do
       -- that may or may not be written to by the caller.
       -- This is somewhat like the behavior of `cat` for example.
       (_, paths) -> return paths
-  withPushParams env opts name $ \pushParams -> do
-    (errors, validPaths) <- liftIO $ resolveStorePaths (pushParamsStore pushParams) (map toS inputStorePaths)
-    liftIO $ forM_ errors $ uncurry logStorePathWarning
-    pushedPaths <-
-      pushClosure
-        (mapConcurrentlyBounded (numJobs opts))
-        pushParams
-        validPaths
-    case (length inputStorePaths, length pushedPaths) of
-      (0, _) -> putErrText "Nothing to push."
-      (_, 0) -> putErrText "Nothing to push - all store paths are already on Cachix."
-      _ -> putErrText "\nAll done."
+  Progress.withConsoleRegions $
+    withPushParams env opts name $ \pushParams -> do
+      (errors, validPaths) <- liftIO $ resolveStorePaths (pushParamsStore pushParams) (map toS inputStorePaths)
+      liftIO $ forM_ errors $ uncurry logStorePathWarning
+      pushedPaths <-
+        pushClosure
+          (mapConcurrentlyBounded (numJobs opts))
+          pushParams
+          validPaths
+      case (length inputStorePaths, length pushedPaths) of
+        (0, _) -> putErrText "Nothing to push."
+        (_, 0) -> putErrText "Nothing to push - all store paths are already on Cachix."
+        _ -> putErrText "\nAll done."
 
 pushStrategy :: Store -> Maybe Token -> PushOptions -> Text -> BinaryCache.CompressionMethod -> StorePath -> PushStrategy IO ()
 pushStrategy store authToken opts name compressionMethod storePath =
@@ -96,36 +97,22 @@ pushStrategy store authToken opts name compressionMethod storePath =
         else color Yellow $ "retry #" <> show (rsIterNumber retryStatus) <> " "
 
     showUploadProgress retryStatus size = do
-      let hSize = toS $ humanSize $ fromIntegral size
+      let hSize = humanSize $ fromIntegral size
       path <- liftIO $ decodeUtf8With lenientDecode <$> storePathToPath store storePath
 
-      interactiveProgress <- liftIO $ useInteractiveProgress stderr
-      onTick <-
-        if interactiveProgress
-          then do
-            let bar = color Blue "[:bar] " <> toS (retryText retryStatus) <> toS path <> " (:percent of " <> hSize <> ")"
-                barLength = T.length $ T.replace ":percent" "  0%" (T.replace "[:bar]" "" (toS bar))
-
-            progressBar <-
-              liftIO $
-                newProgressBar
-                  def
-                    { pgTotal = fromIntegral size,
-                      -- https://github.com/yamadapc/haskell-ascii-progress/issues/24
-                      pgWidth = 20 + barLength,
-                      pgOnCompletion = Just $ color Green "✓ " <> toS path <> " (" <> hSize <> ")",
-                      pgFormat = bar
-                    }
-
-            return $ liftIO . tickN progressBar . BS.length
-          else do
-            -- we append newline instead of putStrLn due to https://github.com/haskell/text/issues/242
-            appendErrText $ retryText retryStatus <> "Pushing " <> path <> " (" <> toS hSize <> ")\n"
-            return $ const pass
-
-      Conduit.awaitForever $ \chunk -> do
-        Conduit.yield chunk
-        onTick chunk
+      interactiveProgress <- liftIO $ useInteractiveProgressForHandles [stdout, stderr]
+      if interactiveProgress
+        then do
+          let acquire = Progress.newUploadProgressBar (toS path) size (toS (retryText retryStatus))
+          Conduit.bracketP acquire Progress.cancelProgressBar $ \progressBar -> do
+            Conduit.awaitForever $ \chunk -> do
+              Conduit.yield chunk
+              liftIO $ Progress.tickProgressBar progressBar (BS.length chunk)
+            liftIO $ Progress.completeProgressBar progressBar
+        else do
+          -- we append newline instead of putStrLn due to https://github.com/haskell/text/issues/242
+          appendErrText $ retryText retryStatus <> "Pushing " <> path <> " (" <> hSize <> ")\n"
+          Conduit.awaitForever Conduit.yield
 
 withPushParams :: Env -> PushOptions -> BinaryCacheName -> (PushParams IO () -> IO ()) -> IO ()
 withPushParams env pushOpts name m = do

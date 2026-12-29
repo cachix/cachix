@@ -93,6 +93,7 @@ library
     Cachix.Client.NixConf
     Cachix.Client.NixVersion
     Cachix.Client.OptionsParser
+    Cachix.Client.Progress
     Cachix.Client.Push
     Cachix.Client.Push.S3
     Cachix.Client.PushQueue
@@ -306,6 +307,7 @@ test-suite cachix-test
     NetRcSpec
     NixConfSpec
     NixVersionSpec
+    ProgressSpec
     PushSpec
     RetrySpec
     SecretSpecSpec

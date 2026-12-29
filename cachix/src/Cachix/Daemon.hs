@@ -47,6 +47,7 @@ import Network.Socket.ByteString qualified as Socket.BS
 import Protolude hiding (bracket)
 import System.Environment (lookupEnv)
 import System.IO.Error (isResourceVanishedError)
+import System.Mem.Weak (Weak, deRefWeak)
 import System.Posix.Process (getProcessID)
 import System.Posix.Signals qualified as Signal
 import System.Timeout (timeout)
@@ -227,33 +228,33 @@ stopIO DaemonEnv {daemonEventLoop} =
 installSignalHandlers :: Daemon ()
 installSignalHandlers = do
   withRunInIO $ \runInIO -> do
-    mainThreadId <- myThreadId
+    weakMainThreadId <- mkWeakThreadId =<< myThreadId
     -- Track Ctrl+C attempts
     interruptRef <- newIORef False
 
     -- Install signal handlers using runInIO to properly run Daemon actions from IO
-    _ <- Signal.installHandler Signal.sigTERM (Signal.Catch (runInIO (termHandler mainThreadId))) Nothing
-    _ <- Signal.installHandler Signal.sigINT (Signal.Catch (runInIO (intHandler mainThreadId interruptRef))) Nothing
+    _ <- Signal.installHandler Signal.sigTERM (Signal.Catch (runInIO (termHandler weakMainThreadId))) Nothing
+    _ <- Signal.installHandler Signal.sigINT (Signal.Catch (runInIO (intHandler weakMainThreadId interruptRef))) Nothing
 
     return ()
   where
     -- SIGTERM: Trigger immediate shutdown
-    termHandler :: ThreadId -> Daemon ()
-    termHandler mainThreadId = do
+    termHandler :: Weak ThreadId -> Daemon ()
+    termHandler weakMainThreadId = do
       Katip.logFM Katip.InfoS "sigTERM received. Exiting immediately..."
-      startExitTimer mainThreadId
+      startExitTimer weakMainThreadId
       liftIO CNix.Util.triggerInterrupt
       eventLoop <- asks daemonEventLoop
       -- Signal directly to the event loop to ensure exit even if queue is full
       EventLoop.exitLoopWithFailure EventLoopClosed eventLoop
 
     -- SIGINT: First try to shutdown gracefully, on second press force exit
-    intHandler :: ThreadId -> IORef Bool -> Daemon ()
-    intHandler mainThreadId interruptRef =
-      handleInterrupt mainThreadId interruptRef
+    intHandler :: Weak ThreadId -> IORef Bool -> Daemon ()
+    intHandler weakMainThreadId interruptRef =
+      handleInterrupt weakMainThreadId interruptRef
 
-    handleInterrupt :: ThreadId -> IORef Bool -> Daemon ()
-    handleInterrupt mainThreadId interruptRef = do
+    handleInterrupt :: Weak ThreadId -> IORef Bool -> Daemon ()
+    handleInterrupt weakMainThreadId interruptRef = do
       liftIO CNix.Util.triggerInterrupt
       isSecondInterrupt <- liftIO $ atomicModifyIORef' interruptRef (True,)
       eventLoop <- asks daemonEventLoop
@@ -261,21 +262,21 @@ installSignalHandlers = do
       if isSecondInterrupt
         then do
           Katip.logFM Katip.InfoS "Exiting immediately..."
-          startExitTimer mainThreadId
+          startExitTimer weakMainThreadId
           -- Force shutdown at the event loop level to ensure exit even if queue is full
           EventLoop.exitLoopWithFailure EventLoopClosed eventLoop
           -- Interrupt the main thread right away so we don't wait for graceful shutdown.
-          liftIO $ throwTo mainThreadId ExitSuccess
+          liftIO $ deRefWeak weakMainThreadId >>= traverse_ (`throwTo` ExitSuccess)
         else do
           Katip.logFM Katip.InfoS "Shutting down gracefully (Ctrl+C again to force exit)..."
           EventLoop.send eventLoop ShutdownGracefully
 
     -- Start a timer to ensure we exit even if the event loop hangs
-    startExitTimer :: ThreadId -> Daemon ()
-    startExitTimer mainThreadId = do
+    startExitTimer :: Weak ThreadId -> Daemon ()
+    startExitTimer weakMainThreadId = do
       void $ liftIO $ forkIO $ do
         threadDelay (15 * 1000 * 1000) -- 15 seconds
-        throwTo mainThreadId ExitSuccess
+        deRefWeak weakMainThreadId >>= traverse_ (`throwTo` ExitSuccess)
 
 queueJob :: PushManager.PushJob -> Daemon Bool
 queueJob pushJob = do

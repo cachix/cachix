@@ -34,6 +34,7 @@ import Protolude.Conv
 import System.Directory qualified as Directory
 import System.Environment (getEnv, lookupEnv)
 import System.FilePath ((<.>), (</>))
+import System.Mem.Weak (deRefWeak)
 import System.Posix.Files qualified as Posix.Files
 import System.Posix.Process qualified as Posix
 import System.Posix.Signals qualified as Signals
@@ -194,7 +195,7 @@ withAgentLock agent action =
 
 installSignalHandlers :: IO () -> IO ()
 installSignalHandlers shutdown = do
-  mainThreadId <- myThreadId
+  weakMainThreadId <- mkWeakThreadId =<< myThreadId
   -- Track Ctrl+C attempts
   interruptRef <- newIORef False
 
@@ -208,7 +209,7 @@ installSignalHandlers shutdown = do
       Signals.sigTERM
       ( Signals.Catch $ do
           safeShutdown
-          throwTo mainThreadId ExitSuccess
+          deRefWeak weakMainThreadId >>= traverse_ (`throwTo` ExitSuccess)
       )
       Nothing
 
@@ -219,7 +220,7 @@ installSignalHandlers shutdown = do
       ( Signals.Catch $ do
           isSecondInterrupt <- liftIO $ atomicModifyIORef' interruptRef (True,)
           if isSecondInterrupt
-            then throwTo mainThreadId ExitSuccess
+            then deRefWeak weakMainThreadId >>= traverse_ (`throwTo` ExitSuccess)
             else safeShutdown
       )
       Nothing

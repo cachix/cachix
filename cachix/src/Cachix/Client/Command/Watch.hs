@@ -17,6 +17,7 @@ import Cachix.Client.OptionsParser
     defaultKeepAliveInterval,
     defaultKeepAliveTimeout,
   )
+import Cachix.Client.Progress qualified as Progress
 import Cachix.Client.Push
 import Cachix.Client.WatchStore qualified as WatchStore
 import Cachix.Daemon qualified as Daemon
@@ -45,9 +46,10 @@ import System.Posix.Signals qualified as Signals
 import System.Process qualified
 
 watchStore :: Env -> PushOptions -> Text -> IO ()
-watchStore env opts name = do
-  withPushParams env opts name $ \pushParams ->
-    WatchStore.startWorkers (pushParamsStore pushParams) (numJobs opts) pushParams
+watchStore env opts name =
+  Progress.withConsoleRegions $
+    withPushParams env opts name $ \pushParams ->
+      WatchStore.startWorkers (pushParamsStore pushParams) (numJobs opts) pushParams
 
 -- | Run a command and upload any new paths to the binary cache.
 --
@@ -128,11 +130,12 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
         ExitFailure _ -> printLog logHandle
         ExitSuccess -> return ()
 
-    postWatchExec chan = do
-      progressState <- Daemon.Progress.newProgressState
-      runConduit $
-        C.sourceTMChan chan
-          .| C.mapM_ (liftIO . Daemon.Progress.displayPushEvent progressState)
+    postWatchExec chan =
+      Progress.withConsoleRegions $ do
+        progressState <- Daemon.Progress.newProgressState
+        runConduit $
+          C.sourceTMChan chan
+            .| C.mapM_ (liftIO . Daemon.Progress.displayPushEvent progressState)
 
     printLog h = getLineLoop
       where
@@ -159,7 +162,8 @@ watchExecStore env pushOpts name cmd args =
             }
         watch = do
           hDuplicateTo stderr stdout -- redirect all stdout to stderr
-          WatchStore.startWorkers (pushParamsStore pushParams) (numJobs pushOpts) pushParams
+          Progress.withConsoleRegions $
+            WatchStore.startWorkers (pushParamsStore pushParams) (numJobs pushOpts) pushParams
 
     (_, exitCode) <-
       Async.concurrently watch $ do

@@ -1,5 +1,6 @@
 module Cachix.Client
   ( main,
+    installSignalHandlers,
   )
 where
 
@@ -23,11 +24,11 @@ import Cachix.Deploy.OptionsParser qualified as DeployOptions
 import Hercules.CNix qualified as CNix
 import Hercules.CNix.Util qualified as CNix.Util
 import Protolude
-import System.Console.AsciiProgress (displayConsoleRegions)
+import System.Mem.Weak (deRefWeak)
 import System.Posix.Signals qualified as Signal
 
 main :: IO ()
-main = displayConsoleRegions $ do
+main = do
   (flags, command) <- getOpts
   env <- mkEnv flags
 
@@ -66,7 +67,9 @@ installSignalHandlers :: IO ()
 installSignalHandlers = do
   -- CNix drops its Haskell interrupt callback. Interrupt both Nix and the
   -- command thread so signals terminate work in either runtime.
-  mainThreadId <- myThreadId
+  -- Hold a weak reference so the signal handler table does not retain a strong
+  -- GC root to the main thread and disable GHC deadlock detection.
+  weakMainThreadId <- mkWeakThreadId =<< myThreadId
   for_ [Signal.sigINT, Signal.sigTERM, Signal.sigHUP] $ \signal ->
     Signal.installHandler
       signal
@@ -74,7 +77,7 @@ installSignalHandlers = do
           CNix.Util.triggerInterrupt
           -- Use an asynchronous exception so HTTP clients do not wrap it as
           -- a connection failure and retry the interrupted request.
-          throwTo mainThreadId UserInterrupt
+          deRefWeak weakMainThreadId >>= traverse_ (`throwTo` UserInterrupt)
       )
       Nothing
 

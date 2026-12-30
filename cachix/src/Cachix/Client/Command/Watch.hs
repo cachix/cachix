@@ -6,6 +6,7 @@ module Cachix.Client.Command.Watch
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.Command.Push
 import Cachix.Client.Config qualified as Config
 import Cachix.Client.Env (Env (..))
@@ -25,7 +26,6 @@ import Cachix.Daemon.Log qualified as Daemon.Log
 import Cachix.Daemon.NarinfoQuery (NarinfoQueryOptions)
 import Cachix.Daemon.PostBuildHook qualified as Daemon.PostBuildHook
 import Cachix.Daemon.Progress qualified as Daemon.Progress
-import Cachix.Daemon.Protocol qualified as Protocol
 import Cachix.Daemon.PushManager qualified as PushManager
 import Cachix.Daemon.Types
 import Cachix.Daemon.Types.Daemon qualified as Daemon.Types
@@ -34,11 +34,13 @@ import Cachix.Types.BinaryCache qualified as BinaryCache
 import Cachix.Types.Capabilities qualified as Capabilities
 import Conduit
 import Control.Concurrent.Async qualified as Async
+import Control.Concurrent.STM (modifyTVar', newTVarIO, readTVar)
 import Control.Exception.Safe (catchAny)
 import Data.Conduit.Combinators qualified as C
 import Data.Conduit.TMChan qualified as C
 import Data.Generics.Labels ()
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text.IO (hGetLine)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -62,7 +64,7 @@ watchStore env opts name =
         (pushParamsStore pushParams)
         (numJobs opts)
         pushParams
-        (publishTracesForPaths env pushParams cacheInfo)
+        (publishChainAndReport env pushParams cacheInfo)
 
 -- | Run a command and upload any new paths to the binary cache.
 --
@@ -112,37 +114,47 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
         exitCode <- Daemon.Log.withLogger logger $ \registeredLogger -> do
           daemon <- Daemon.new env store daemonOptions registeredLogger pushOpts cacheName
           observedDrvsRef <- newIORef (Set.empty :: Set FilePath)
+          let bc = Daemon.Types.daemonBinaryCache daemon
+              supportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces (BinaryCache.capabilities bc)
+
+          when supportsTraces $
+            Daemon.PostBuildHook.writeHookScript hookEnv True
 
           daemonExitRef <- newIORef ExitSuccess
 
           exitCode' <- bracket (startDaemonThread daemon) (shutdownDaemonThread daemon logHandle daemonExitRef) $ \_ -> do
+            let runCommand = do
+                  processEnv <- getEnvironment
+                  let newProcessEnv = Daemon.PostBuildHook.modifyEnv (Daemon.PostBuildHook.envVar hookEnv) processEnv
+                  let process =
+                        (System.Process.proc (toS cmd) (toS <$> args))
+                          { System.Process.std_out = System.Process.Inherit,
+                            System.Process.env = Just newProcessEnv,
+                            System.Process.delegate_ctlc = True
+                          }
+                  System.Process.withCreateProcess process $ \_ _ _ processHandle ->
+                    System.Process.waitForProcess processHandle
             cmdExit <-
-              withDrvWatcher store observedDrvsRef $ do
-                processEnv <- getEnvironment
-                let newProcessEnv = Daemon.PostBuildHook.modifyEnv (Daemon.PostBuildHook.envVar hookEnv) processEnv
-                let process =
-                      (System.Process.proc (toS cmd) (toS <$> args))
-                        { System.Process.std_out = System.Process.Inherit,
-                          System.Process.env = Just newProcessEnv,
-                          System.Process.delegate_ctlc = True
-                        }
-                System.Process.withCreateProcess process $ \_ _ _ processHandle ->
-                  System.Process.waitForProcess processHandle
+              if supportsTraces
+                then withDrvWatcher store observedDrvsRef runCommand
+                else runCommand
 
-            -- Queue observed .drv files into the daemon before shutdown so
-            -- early-cutoff derivations (which never trigger post-build-hook)
-            -- still publish their build traces and dependency edges through the
-            -- same PushManager error/drain pipeline.
-            observedDrvs <- Set.toAscList <$> readIORef observedDrvsRef
-            let bc = Daemon.Types.daemonBinaryCache daemon
-            when (Capabilities.hasCapability Capabilities.publishBuildTraces (BinaryCache.capabilities bc) && not (null observedDrvs)) $
-              void $
-                PushManager.runPushManager (Daemon.Types.daemonPushManager daemon) $
-                  PushManager.addPushJobFromRequest
-                    Protocol.PushRequest
-                      { Protocol.storePaths = observedDrvs,
-                        Protocol.subscribeToUpdates = False
-                      }
+            -- Queue realized CA derivations observed during the command before
+            -- shutdown so early-cutoff derivations (which never trigger
+            -- post-build-hook) still publish their build traces and dependency
+            -- edges through PushManager.
+            when supportsTraces $ do
+              observedDrvs <- Set.toAscList <$> readIORef observedDrvsRef
+              unless (null observedDrvs) $ do
+                chain <- BuildTrace.resolveChain store observedDrvs
+                let hasTraceWork =
+                      not (Map.null (BuildTrace.rcTraces chain))
+                        || not (Map.null (BuildTrace.rcDependencies chain))
+                    outPaths = BuildTrace.rcOutputPaths chain
+                when (hasTraceWork && not (null outPaths)) $
+                  void $
+                    PushManager.runPushManager (Daemon.Types.daemonPushManager daemon) $
+                      PushManager.addResolvedPushJob outPaths chain
 
             pure cmdExit
 
@@ -155,17 +167,31 @@ watchExecDaemon env pushOpts batchOptions cacheName cmd args = do
   where
     withDrvWatcher store ref action = do
       storeDirPath <- toS . decodeUtf8With lenientDecode <$> storeDir store
+      inFlight <- newTVarIO (0 :: Int)
       FSNotify.withManager $ \mgr -> do
         stopWatch <-
           FSNotify.watchDir
             mgr
             storeDirPath
             (\case FSNotify.Removed fp _ _ -> ".drv.lock" `isSuffixOf` fp; _ -> False)
-            (\case FSNotify.Removed fp _ _ -> atomicModifyIORef' ref (\s -> (Set.insert (take (length fp - 5) fp) s, ())); _ -> pass)
+            ( \case
+                FSNotify.Removed fp _ _ ->
+                  bracket_
+                    (atomically $ modifyTVar' inFlight (+ 1))
+                    (atomically $ modifyTVar' inFlight (\n -> n - 1))
+                    (atomicModifyIORef' ref (\s -> (Set.insert (take (length fp - 5) fp) s, ())))
+                _ -> pass
+            )
             `catchAny` \err -> do
               putErrText $ color Yellow $ "Warning: could not watch store for .drv files: " <> toS (displayException err)
               pure pass
-        action `finally` stopWatch
+        let drainAndStop = do
+              -- Allow buffered kernel inotify / macOS FSEvents events from a
+              -- just-finished build to arrive before removing the watch.
+              threadDelay 100_000
+              stopWatch
+              atomically $ readTVar inFlight >>= check . (== 0)
+        action `finally` drainAndStop
     -- Launch the daemon in the background and subscribe to all push events
     startDaemonThread daemon = do
       daemonThread <- Async.async $ Daemon.run daemon
@@ -222,7 +248,7 @@ watchExecStore env pushOpts name cmd args =
               (pushParamsStore pushParams)
               (numJobs pushOpts)
               pushParams
-              (publishTracesForPaths env pushParams cacheInfo)
+              (publishChainAndReport env pushParams cacheInfo)
 
     (_, exitCode) <-
       Async.concurrently watch $ do

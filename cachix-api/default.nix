@@ -18,7 +18,7 @@ mkDerivation {
   ];
   testHaskellDepends = [
     aeson base bytestring containers crypton hspec protolude servant
-    sop-core uuid websockets
+    sop-core time uuid websockets
   ];
   testToolDepends = [ hspec-discover ];
   homepage = "https://github.com/cachix/cachix#readme";

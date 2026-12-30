@@ -121,11 +121,9 @@ parseDeprecationHeaders headers = do
       mSunsetHeader = listToMaybe [v | (k, v) <- lowerHeaders, k == "sunset"]
       linkValues = [v | (k, v) <- lowerHeaders, k == "link"]
       links = concatMap parseLinks linkValues
-  mDep <- case mDepHeader of
-    Just raw -> Just <$> parseDeprecationHeader raw
-    Nothing -> Just Nothing
-  let mSunset = mSunsetHeader >>= parseSunsetHeader
-  guard (isJust mDepHeader || isJust mSunset)
+      mDep = mDepHeader >>= parseDeprecationHeader
+      mSunset = mSunsetHeader >>= parseSunsetHeader
+  guard (isJust mDep || isJust mSunset)
   pure
     DeprecationInfo
       { deprecatedAt = join mDep,

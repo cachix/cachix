@@ -54,6 +54,20 @@ spec = describe "Cachix.API.Deprecation" $ do
   it "returns Nothing when neither Deprecation nor Sunset header is present" $
     parseDeprecationHeaders [("Link", "<https://example.com>; rel=\"deprecation\"")] `shouldBe` Nothing
 
+  it "preserves a valid Sunset header when Deprecation has an unrecognized value" $ do
+    let headers =
+          [ ("Deprecation", "false"),
+            ("Sunset", "Tue, 01 Sep 2026 00:00:00 GMT")
+          ]
+    parseDeprecationHeaders headers
+      `shouldBe` Just
+        DeprecationInfo
+          { deprecatedAt = Nothing,
+            sunsetAt = Just sunTime,
+            deprecationUrl = Nothing,
+            successorUrl = Nothing
+          }
+
   it "renders a concise human-readable notice" $ do
     let info =
           DeprecationInfo

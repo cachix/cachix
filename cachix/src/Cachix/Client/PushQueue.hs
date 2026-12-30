@@ -8,6 +8,7 @@ Use SIGINT to safely exit on demand.
 -}
 module Cachix.Client.PushQueue
   ( startWorkers,
+    startWorkersWithCallback,
     Queue,
   )
 where
@@ -40,8 +41,8 @@ data QueryWorkerState = QueryWorkerState
     lock :: Lock.Lock
   }
 
-worker :: Push.PushParams IO () -> PushWorkerState -> IO ()
-worker pushParams workerState = forever $ do
+worker :: Push.PushParams IO () -> PushWorkerState -> (StorePath -> IO ()) -> IO ()
+worker pushParams workerState onPathReady = forever $ do
   storePath <- atomically $ TBQueue.readTBQueue $ pushQueue workerState
   bracket_ (inProgressModify (+ 1)) (inProgressModify (\x -> x - 1)) $ do
     let store = Push.pushParamsStore pushParams
@@ -51,6 +52,7 @@ worker pushParams workerState = forever $ do
         (_, missingPaths) <- getMissingPathsForClosure pushParams [validStorePath]
         for_ missingPaths $ \missingPath ->
           retryAll $ Push.uploadStorePath pushParams missingPath
+        onPathReady validStorePath
   where
     inProgressModify f =
       atomically $ modifyTVar' (inProgress workerState) f
@@ -58,7 +60,14 @@ worker pushParams workerState = forever $ do
 -- NOTE: producer is responsible for signaling SIGINT upon termination
 -- NOTE: producer should return an `IO ()` that should be a blocking operation for terminating it
 startWorkers :: Int -> (Queue -> IO (IO ())) -> Push.PushParams IO () -> IO ()
-startWorkers numWorkers mkProducer pushParams = do
+startWorkers numWorkers mkProducer pushParams =
+  startWorkersWithCallback numWorkers mkProducer pushParams (const pass)
+
+-- | Like 'startWorkers', but invokes @onPathReady@ for each store path strictly
+-- after its NAR closure has been uploaded (or verified already present on the
+-- cache).
+startWorkersWithCallback :: Int -> (Queue -> IO (IO ())) -> Push.PushParams IO () -> (StorePath -> IO ()) -> IO ()
+startWorkersWithCallback numWorkers mkProducer pushParams onPathReady = do
   -- start query worker
   (newQueryQueue, newPushQueue, newLock) <-
     atomically $
@@ -70,7 +79,7 @@ startWorkers numWorkers mkProducer pushParams = do
   stopProducerCallback <- mkProducer newQueryQueue
   progress <- newTVarIO 0
   let pushWorkerState = PushWorkerState newPushQueue progress
-  pushWorker <- async $ replicateConcurrently_ numWorkers $ worker pushParams pushWorkerState
+  pushWorker <- async $ replicateConcurrently_ numWorkers $ worker pushParams pushWorkerState onPathReady
 
   -- Gracefully shutdown the workers on interrupt
   let handler =

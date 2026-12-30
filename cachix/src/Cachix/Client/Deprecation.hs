@@ -36,7 +36,7 @@ import Cachix.Types.Capabilities
     CapabilityName (..),
     capabilityDeprecation,
   )
-import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, writeTVar)
+import Control.Concurrent.STM (TVar, newTVarIO, readTVar, writeTVar)
 import Data.CaseInsensitive qualified as CI
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -93,6 +93,14 @@ emitNotice NoticeTracker {ntSeen, ntCooldown, ntNow, ntEmit} key msg = do
         pure True
   when shouldEmit (ntEmit msg)
 
+-- | Canonical deduplication key shared between HTTP @Deprecation@/@Sunset@
+-- headers and V3 JSON @endpoint_deprecated@ warnings so an endpoint
+-- deprecation is shown at most once per CLI run.
+endpointDeprecationKey :: Maybe UTCTime -> Maybe Text -> Text
+endpointDeprecationKey mSunset mDocs =
+  "endpoint-deprecated:"
+    <> T.intercalate "|" [fromMaybe "" mDocs, maybe "" show mSunset]
+
 -- | Inspect HTTP response headers for RFC 9745 @Deprecation@ and RFC 8594
 -- @Sunset@ signals and emit at most one deduplicated notice per deprecation
 -- lifecycle identity.
@@ -100,18 +108,8 @@ inspectResponseHeaders :: NoticeTracker -> ResponseHeaders -> IO ()
 inspectResponseHeaders tracker headers =
   case parseDeprecationHeaders [(CI.original name, val) | (name, val) <- headers] of
     Nothing -> pass
-    Just info ->
-      emitNotice tracker (headerKey info) (renderDeprecationNotice Nothing info)
-  where
-    headerKey DeprecationInfo {deprecatedAt, sunsetAt, deprecationUrl, successorUrl} =
-      "http-deprecation:"
-        <> T.intercalate
-          "|"
-          [ fromMaybe "" deprecationUrl,
-            fromMaybe "" successorUrl,
-            maybe "" show sunsetAt,
-            maybe "" show deprecatedAt
-          ]
+    Just info@DeprecationInfo {sunsetAt, deprecationUrl} ->
+      emitNotice tracker (endpointDeprecationKey sunsetAt deprecationUrl) (renderDeprecationNotice Nothing info)
 
 -- | Emit V3 JSON warnings through the tracker, deduplicating lifecycle
 -- warnings (@endpoint_deprecated@ and unknown codes) and avoiding repetition
@@ -120,9 +118,8 @@ emitV3Warnings :: (Code w) => NoticeTracker -> [OrUnknown (Warning w)] -> IO ()
 emitV3Warnings tracker = traverse_ $ \w ->
   let msg = renderWarning w
       key = case w of
-        Known (Common EndpointDeprecated {sunset, replacement, docsUrl}) ->
-          "v3-endpoint-deprecated:"
-            <> T.intercalate "|" [fromMaybe "" replacement, fromMaybe "" docsUrl, maybe "" show sunset]
+        Known (Common EndpointDeprecated {sunset, docsUrl}) ->
+          endpointDeprecationKey sunset docsUrl
         Known (Common (UnknownField _)) -> "v3-warning:unknown_field:" <> msg
         Known (Common (UnknownParameter _)) -> "v3-warning:unknown_parameter:" <> msg
         Known (Specific _) -> "v3-warning:specific:" <> msg

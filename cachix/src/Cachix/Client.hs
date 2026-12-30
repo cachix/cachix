@@ -33,8 +33,9 @@ main = do
   (flags, command) <- getOpts
   env <- mkEnv flags
 
-  initNixStore
-  installSignalHandlers
+  let useNixStore = needsNixStore command
+  when useNixStore initNixStore
+  installSignalHandlers useNixStore
 
   let cachixOptions = cachixoptions env
   case command of
@@ -63,9 +64,21 @@ main = do
       Command.watchExec env watchExecMode pushArgs batchOptions name cmd args
     WatchStore watchArgs name -> Command.watchStore env watchArgs name
 
+needsNixStore :: CachixCommand -> Bool
+needsNixStore = \case
+  Daemon (DaemonRun {}) -> True
+  Daemon (DaemonPushPaths {}) -> True
+  Daemon (DaemonWatchExec {}) -> True
+  Import {} -> True
+  Pin {} -> True
+  Push (PushPaths {}) -> True
+  WatchExec {} -> True
+  WatchStore {} -> True
+  _ -> False
+
 -- | Install client-wide signal handlers.
-installSignalHandlers :: IO ()
-installSignalHandlers = do
+installSignalHandlers :: Bool -> IO ()
+installSignalHandlers useNixStore = do
   -- CNix drops its Haskell interrupt callback. Interrupt both Nix and the
   -- command thread so signals terminate work in either runtime.
   -- Hold a weak reference so the signal handler table does not retain a strong
@@ -75,7 +88,7 @@ installSignalHandlers = do
     Signal.installHandler
       signal
       ( Signal.Catch $ do
-          CNix.Util.triggerInterrupt
+          when useNixStore CNix.Util.triggerInterrupt
           -- Use an asynchronous exception so HTTP clients do not wrap it as
           -- a connection failure and retry the interrupted request.
           deRefWeak weakMainThreadId >>= traverse_ (`throwTo` UserInterrupt)
@@ -100,9 +113,10 @@ initNixStore = do
   -- NixOS/Linux (avoids Nix >= 2.35's private mount namespace requirement and
   -- keeps daemon protocol compatibility across Nix versions).
   Client.CNix.preferDaemonStoreIfAvailable
-  -- Enable ca-derivations before opening any Store so LocalStore prepares its
-  -- Realisations SQLite statements for build-trace queries.
-  Client.CNix.enableBuildTraceFeature
+  -- Enable ca-derivations when connecting to nix-daemon (or when already
+  -- configured by the user), avoiding surprise SQLite schema migrations or
+  -- read-only crashes on direct local stores of non-CA users.
+  Client.CNix.enableBuildTraceFeatureIfDaemon
 
   -- darwin: restore the signal mask modified by Nix
   -- https://github.com/cachix/cachix/issues/501

@@ -9,6 +9,8 @@ module Cachix.Client.Command.Push
     withPushParamsWithCacheInfo,
     publishTracesForPaths,
     publishTracesForChain,
+    publishTracesForChainWith,
+    publishChainAndReport,
     handleCacheResponse,
     getConfigSigningKey,
     getPushSecret,
@@ -18,7 +20,7 @@ where
 
 import Cachix.API qualified as API
 import Cachix.Client.BuildTrace qualified as BuildTrace
-import Cachix.Client.CNix (logStorePathWarning, resolveStorePaths)
+import Cachix.Client.CNix (logStorePathWarning)
 import Cachix.Client.Config qualified as Config
 import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env (Env (..), effectiveHost)
@@ -41,7 +43,7 @@ import Control.Exception.Safe (throwM)
 import Control.Retry (RetryStatus (rsIterNumber))
 import Data.ByteString qualified as BS
 import Data.Conduit qualified as Conduit
-import Data.List (partition)
+import Data.Map.Strict qualified as Map
 import Data.String.Here
 import Data.Text qualified as T
 import Hercules.CNix (StorePath)
@@ -83,29 +85,19 @@ push env opts name cliPaths = do
           caps = pciCapabilities cacheInfo
           supportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces caps
           rawFilePaths = map toS inputStorePaths
-          (drvPaths, nonDrvPaths) = partition (".drv" `isSuffixOf`) rawFilePaths
-      chain <-
-        if supportsTraces
-          then BuildTrace.resolveChain store rawFilePaths
-          else pure BuildTrace.emptyResolvedChain
-      forM_ (BuildTrace.rcWarnings chain) $ \w ->
+      BuildTrace.PushPlan {..} <- BuildTrace.planPushTargets store supportsTraces rawFilePaths
+      forM_ (BuildTrace.rcWarnings ppChain) $ \w ->
         putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
-      -- When the server supports build traces, push only runtime output store
-      -- paths (resolved outputs from .drv inputs plus explicit non-.drv inputs)
-      -- rather than uploading .drv NARs. On older servers, preserve legacy behavior.
-      let targetOutputPaths
-            | supportsTraces = ordNub (nonDrvPaths <> if null drvPaths then [] else BuildTrace.rcOutputPaths chain)
-            | otherwise = rawFilePaths
-      (errors, validPaths) <- liftIO $ resolveStorePaths store targetOutputPaths
-      liftIO $ forM_ errors $ uncurry logStorePathWarning
+      liftIO $ forM_ ppInvalidPaths $ uncurry logStorePathWarning
       pushedPaths <-
         pushClosure
           (mapConcurrentlyBounded (numJobs opts))
           pushParams
-          validPaths
-      report <- publishTracesForChain env pushParams cacheInfo chain
+          ppValidPaths
+      report <- publishTracesForChain env pushParams cacheInfo ppChain
       reportBuildTraceOutcome env True report
-      case (length inputStorePaths, length pushedPaths, null (BuildTrace.rcTraces chain)) of
+      let noTraces = Map.null (BuildTrace.rcTraces ppChain) && Map.null (BuildTrace.rcDependencies ppChain)
+      case (length inputStorePaths, length pushedPaths, noTraces) of
         (0, _, _) -> putErrText "Nothing to push."
         (_, 0, True) -> putErrText "Nothing to push - all store paths are already on Cachix."
         _ -> putErrText "\nAll done."
@@ -114,34 +106,49 @@ publishTracesForPaths :: Env -> PushParams IO () -> PushCacheInfo -> [FilePath] 
 publishTracesForPaths env pushParams cacheInfo paths =
   when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo) && not (null paths)) $ do
     chain <- BuildTrace.resolveChain (pushParamsStore pushParams) paths
+    publishChainAndReport env pushParams cacheInfo chain
+
+publishChainAndReport :: Env -> PushParams IO () -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO ()
+publishChainAndReport env pushParams cacheInfo chain =
+  when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo)) $ do
     forM_ (BuildTrace.rcWarnings chain) $ \w ->
       putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
     report <- publishTracesForChain env pushParams cacheInfo chain
     reportBuildTraceOutcome env False report
 
 publishTracesForChain :: Env -> PushParams m r -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO BuildTrace.PublishOutcomeReport
-publishTracesForChain env pushParams cacheInfo chain = do
-  let token = case pushParamsSecret pushParams of
-        PushToken t -> t
-        PushSigningKey t _ -> t
-      mSigningKey = case pushParamsSecret pushParams of
-        PushToken _ -> Nothing
-        PushSigningKey _ sk -> Just sk
-      domain = toS (baseUrlHost (getBaseUrl (effectiveHost env)))
+publishTracesForChain env pushParams cacheInfo chain =
+  publishTracesForChainWith
+    pushParams
+    (toS (baseUrlHost (getBaseUrl (effectiveHost env))))
+    (pciPublicSigningKeys cacheInfo)
+    (pciCapabilities cacheInfo)
+    chain
+
+publishTracesForChainWith ::
+  PushParams m r ->
+  Text ->
+  [Text] ->
+  Capabilities ->
+  BuildTrace.ResolvedChain ->
+  IO BuildTrace.PublishOutcomeReport
+publishTracesForChainWith pushParams domain publicSigningKeys caps chain = do
+  let (token, mSigningKey) = case pushParamsSecret pushParams of
+        PushToken t -> (t, Nothing)
+        PushSigningKey t sk -> (t, Just sk)
   BuildTrace.publishResolvedChain
     (pushParamsClientEnv pushParams)
     token
     (pushParamsName pushParams)
     domain
-    (pciPublicSigningKeys cacheInfo)
+    publicSigningKeys
     mSigningKey
-    (pciCapabilities cacheInfo)
+    caps
     chain
 
 reportBuildTraceOutcome :: Env -> Bool -> BuildTrace.PublishOutcomeReport -> IO ()
-reportBuildTraceOutcome env failOnError BuildTrace.PublishOutcomeReport {..} = do
-  forM_ porWarnings $ \w ->
-    Deprecation.emitNotice (noticeTracker env) ("build-trace-warning:" <> w) ("build traces: " <> w)
+reportBuildTraceOutcome env failOnError report@BuildTrace.PublishOutcomeReport {porErrors} = do
+  BuildTrace.emitPublishReportWarnings (noticeTracker env) report
   forM_ porErrors $ \err ->
     putErrText $ color Red $ "Error: failed to publish build traces: " <> err
   when (failOnError && not (null porErrors)) $

@@ -69,6 +69,34 @@ spec = describe "Cachix.Client.Deprecation" $ do
         toS msg `shouldContain` "https://docs.cachix.org/api/v3"
       _ -> expectationFailure ("Expected 1 notice, got: " <> show msgs)
 
+  it "deduplicates HTTP Deprecation headers against V3 JSON EndpointDeprecated warnings" $ do
+    emittedRef <- newIORef ([] :: [Text])
+    tracker <-
+      newNoticeTrackerWith
+        defaultNoticeCooldown
+        (pure t0)
+        (\msg -> modifyIORef' emittedRef (<> [msg]))
+    withServer respondDeprecated $ \port _ -> do
+      let hostUri = either (panic . show) identity (parseURI ("http://127.0.0.1:" <> show port))
+          opts = Config.CachixOptions {Config.configPath = "/dev/null", Config.host = hostUri, Config.verbose = False}
+      cenv <- createClientEnvWithNotices tracker opts
+      req <- parseRequest ("http://127.0.0.1:" <> show port <> "/api/v3-alpha/cache/demo/build-traces")
+      void $ httpLbs req (manager cenv)
+    let jsonWarnings :: [OrUnknown (Warning Void)]
+        jsonWarnings =
+          [ Known
+              ( Common
+                  EndpointDeprecated
+                    { sunset = Just sunTime,
+                      replacement = Just "/api/v3/cache/demo/build-traces",
+                      docsUrl = Just "https://docs.cachix.org/api/v3"
+                    }
+              )
+          ]
+    emitV3Warnings tracker jsonWarnings
+    msgs <- readIORef emittedRef
+    length msgs `shouldBe` 1
+
   it "deduplicates V3 EndpointDeprecated and unknown warnings across batches" $ do
     emittedRef <- newIORef ([] :: [Text])
     tracker <-

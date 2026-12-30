@@ -74,7 +74,6 @@ library
   exposed-modules:
     Cachix.Client
     Cachix.Client.BuildTrace
-    Cachix.Client.BuildTrace.ATerm
     Cachix.Client.BuildTrace.Client
     Cachix.Client.BuildTrace.Graph
     Cachix.Client.CNix
@@ -251,7 +250,7 @@ library
     cpp-options:   -DUSE_SECRETSPEC
 
   -- Build traces (build-trace-v2) require Nix >= 2.35.
-  pkgconfig-depends: nix-store >= 2.35
+  pkgconfig-depends: nix-store >=2.35
 
   -- -optcxx-std=c++23 lets inline-c-cpp blocks compile against Nix >= 2.31 headers.
   -- cxx-options does not reach inline-c-cpp blocks. Older Nix headers also accept C++23.
@@ -296,7 +295,7 @@ test-suite cachix-test
   main-is:            Main.hs
   hs-source-dirs:     test
   ghc-options:        -optcxx-std=c++23
-  pkgconfig-depends:  nix-store >= 2.35
+  pkgconfig-depends:  nix-store >=2.35
   other-modules:
     BuildTraceSpec
     ClientSpec
@@ -309,8 +308,8 @@ test-suite cachix-test
     Daemon.PushManagerSpec
     Daemon.TaskQueueSpec
     Daemon.TTLCacheSpec
-    DeprecationSpec
     DeploySpec
+    DeprecationSpec
     EnvSpec
     InstallationModeSpec
     NetRcSpec

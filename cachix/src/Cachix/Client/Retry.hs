@@ -6,6 +6,9 @@ module Cachix.Client.Retry
     retryHttp,
     retryClientM,
     shouldRetryHttpStatusCode,
+    httpRetryPolicy,
+    clientErrorToRetryAction,
+    overrideDelayWithRetryAfterSeconds,
 
     -- * Policies
     endlessConstantRetryPolicy,
@@ -191,6 +194,11 @@ instance Read RetryAfter where
     where
       parseSeconds = RetryAfterSeconds <$> readPrec
       parseWebDate = ReadPrec.lift $ RetryAfterDate <$> readPTime True defaultTimeLocale rfc822DateFormat
+
+-- | Honor a server-supplied @Retry-After@ delay in whole seconds, clamped to
+-- 'maxRetryAfterMicros'. Non-positive values fall back to 'ConsultPolicy'.
+overrideDelayWithRetryAfterSeconds :: (MonadIO m) => Int -> m RetryAction
+overrideDelayWithRetryAfterSeconds = overrideDelayWithRetryAfter . Just . RetryAfterSeconds
 
 -- | Honor a parsed 'RetryAfter', clamped to 'maxRetryAfterMicros'. Negative
 -- or past-dated values fall back to the policy's own delay.

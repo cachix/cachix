@@ -6,6 +6,7 @@ module Cachix.Daemon.PostBuildHook
   ( -- * Post-build hook setup
     PostBuildHookEnv (..),
     withSetup,
+    writeHookScript,
 
     -- * Set up env vars
     EnvVar,
@@ -14,6 +15,7 @@ module Cachix.Daemon.PostBuildHook
     -- * Internal
     buildNixConfEnv,
     buildNixUserConfFilesEnv,
+    postBuildHookScript,
     withRunnerFriendlyTempDirectory,
     unixSocketMaxPath,
   )
@@ -60,7 +62,7 @@ withSetup mdaemonSock f =
         daemonSock = fromMaybe (tempDir </> "daemon.sock") mdaemonSock
 
     cachixBin <- getExecutablePath
-    writeFile postBuildHookScriptPath (postBuildHookScript cachixBin daemonSock)
+    writeFile postBuildHookScriptPath (postBuildHookScript False cachixBin daemonSock)
     setFileMode postBuildHookScriptPath 0o755
 
     mnixConfEnv <- buildNixConfEnv postBuildHookScriptPath
@@ -72,6 +74,14 @@ withSetup mdaemonSock f =
         return nixUserConfFilesEnv
 
     f PostBuildHookEnv {..}
+
+-- | Rewrite the post-build hook script, optionally forwarding @$DRV_PATH^*@
+-- for caches that support CA build traces.
+writeHookScript :: PostBuildHookEnv -> Bool -> IO ()
+writeHookScript PostBuildHookEnv {postBuildHookScriptPath, daemonSock} includeDrvPath = do
+  cachixBin <- getExecutablePath
+  writeFile postBuildHookScriptPath (postBuildHookScript includeDrvPath cachixBin daemonSock)
+  setFileMode postBuildHookScriptPath 0o755
 
 -- | Build the NIX_CONF environment variable.
 --
@@ -134,9 +144,26 @@ postBuildHookConfig scriptPath =
 post-build-hook = ${toS scriptPath :: Text}
   |]
 
-postBuildHookScript :: FilePath -> FilePath -> Text
-postBuildHookScript cachixBin socketPath =
-  [iTrim|
+postBuildHookScript :: Bool -> FilePath -> FilePath -> Text
+postBuildHookScript includeDrvPath cachixBin socketPath
+  | includeDrvPath =
+      [iTrim|
+\#!/bin/sh
+
+\# set -eu
+set -f # disable globbing
+
+set -- $OUT_PATHS
+if [ -n "$DRV_PATH" ]; then
+  set -- "$@" "$DRV_PATH^*"
+fi
+
+exec ${toS cachixBin :: Text} daemon push \\
+  --socket ${toS socketPath :: Text} \\
+  "$@"
+  |]
+  | otherwise =
+      [iTrim|
 \#!/bin/sh
 
 \# set -eu
@@ -144,7 +171,7 @@ set -f # disable globbing
 
 exec ${toS cachixBin :: Text} daemon push \\
   --socket ${toS socketPath :: Text} \\
-  $OUT_PATHS $DRV_PATH
+  $OUT_PATHS
   |]
 
 -- | Maximum length for Unix socket paths (sizeof(sockaddr_un.sun_path)).

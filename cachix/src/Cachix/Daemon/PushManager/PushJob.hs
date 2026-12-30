@@ -13,7 +13,13 @@ import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Protolude
 
 new :: (MonadIO m) => Protocol.PushRequest -> m PushJob
-new pushRequest = do
+new pushRequest = newWithTraceState pushRequest TracesUnplanned
+
+newWithResolvedTraces :: (MonadIO m) => Protocol.PushRequest -> BuildTrace.ResolvedChain -> m PushJob
+newWithResolvedTraces pushRequest chain = newWithTraceState pushRequest (TracesPreResolved chain)
+
+newWithTraceState :: (MonadIO m) => Protocol.PushRequest -> BuildTraceState -> m PushJob
+newWithTraceState pushRequest pushBuildTraceState = do
   pushId <- Protocol.newPushRequestId
   timestamp <- liftIO getCurrentTime
   return $
@@ -24,8 +30,7 @@ new pushRequest = do
         pushQueue = mempty,
         pushResult = mempty,
         pushStats = newStats timestamp,
-        pushBuildTraceChain = Nothing,
-        pushTracesPending = False
+        pushBuildTraceState
       }
 
 newStats :: UTCTime -> JobStats
@@ -78,22 +83,26 @@ queue PushJob {pushQueue} = pushQueue
 result :: PushJob -> PushResult
 result PushJob {pushResult} = pushResult
 
-setBuildTraceChain :: BuildTrace.ResolvedChain -> PushJob -> PushJob
-setBuildTraceChain chain pushJob =
+buildTraceState :: PushJob -> BuildTraceState
+buildTraceState PushJob {pushBuildTraceState} = pushBuildTraceState
+
+setPlannedTraces :: BuildTrace.ResolvedChain -> PushJob -> PushJob
+setPlannedTraces chain pushJob =
   let hasWork = not (Map.null (BuildTrace.rcTraces chain)) || not (Map.null (BuildTrace.rcDependencies chain))
    in pushJob
-        { pushBuildTraceChain = if hasWork then Just chain else Nothing,
-          pushTracesPending = hasWork
+        { pushBuildTraceState = if hasWork then TracesPending chain else TracesDone
         }
 
 markBuildTracesDone :: PushJob -> PushJob
 markBuildTracesDone pushJob =
   pushJob
-    { pushTracesPending = False
+    { pushBuildTraceState = TracesDone
     }
 
 hasPendingTraces :: PushJob -> Bool
-hasPendingTraces PushJob {pushTracesPending} = pushTracesPending
+hasPendingTraces PushJob {pushBuildTraceState} = case pushBuildTraceState of
+  TracesPending _ -> True
+  _ -> False
 
 hasQueuedPaths :: PushJob -> Bool
 hasQueuedPaths = not . Set.null . queue

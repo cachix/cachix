@@ -45,9 +45,9 @@ module Cachix.API.V3.BuildTraces
     TraceValue (..),
     TraceSignature (..),
     DependencySource (..),
+    dependencySourceOptions,
     DependencyTargets (..),
     DependencyEntry (..),
-    dependencySourceOptions,
     MissingTracesRequest (..),
     MissingTracesResponse (..),
     signaturesOf,
@@ -112,9 +112,7 @@ import Cachix.Types.Session (Session)
 import Data.Aeson (FromJSON (..), Options (..), SumEncoding (..), ToJSON (..), camelTo2, genericParseJSON, genericToJSON, withObject, (.:), (.:?))
 import qualified Data.Graph as Graph
 import qualified Data.Map.Strict as Map
-import qualified Data.OpenApi as OpenApi
 import qualified Data.Set as Set
-import qualified Data.Swagger as Swagger
 import qualified Data.Text as Text
 import Numeric.Natural (Natural)
 import Protolude hiding (Location, from, trace)
@@ -178,8 +176,6 @@ data DependencySource
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
 
--- | Aeson options for 'DependencySource'. Exported so Elm and OpenAPI
--- generators agree with the JSON instances.
 dependencySourceOptions :: Options
 dependencySourceOptions =
   jsonOptions
@@ -243,12 +239,6 @@ data TraceKey = TraceKey {drvPath :: DerivationBasename, outputName :: OutputNam
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
   deriving (ToJSON, FromJSON) via Wire TraceKey
-
-instance Swagger.ToSchema TraceKey where
-  declareNamedSchema = Swagger.genericDeclareNamedSchema (Swagger.fromAesonOptions jsonOptions)
-
-instance OpenApi.ToSchema TraceKey where
-  declareNamedSchema = OpenApi.genericDeclareNamedSchema (OpenApi.fromAesonOptions jsonOptions)
 
 -- | The store path of the output, with optional signatures.
 --
@@ -425,28 +415,31 @@ mergeBuildTracesWithDeps traces deps =
         | (entryIdx, DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces}}) <- zip [0 ..] deps
         ]
 
-    -- Group dependencies by canonical NodeHashKey, preserving the first source
-    -- and deduplicating targets by canonical NodeHashKey as well.
-    depGroups :: Map NodeHashKey (DependencySource, Map NodeHashKey TraceKey)
-    depGroups =
-      Map.filter (not . Map.null . snd) $
+    -- Group dependencies by full DependencySource and full TraceKey so
+    -- differing derivation basenames with the same hash are preserved for
+    -- server-side derivation conflict checks, while self-loop and cycle
+    -- detection still operate on canonical NodeHashKeys.
+    depMap :: Map DependencySource (Set TraceKey)
+    depMap =
+      Map.filter (not . Set.null) $
         foldl' addGroup Map.empty deps
       where
         addGroup acc DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces}} =
           let pHash = sourceHashKey from
-              allTargets = fromMaybe [] mTraces
-              childMap = Map.fromList [(targetHashKey t, t) | t <- allTargets, targetHashKey t /= pHash]
-           in Map.insertWith
-                (\(_, cNew) (pOld, cOld) -> (pOld, Map.union cOld cNew))
-                pHash
-                (from, childMap)
-                acc
+              targets = Set.fromList [t | t <- fromMaybe [] mTraces, targetHashKey t /= pHash]
+           in Map.insertWith Set.union from targets acc
 
-    depMap =
-      Map.fromList
-        [ (parent, Set.fromList (Map.elems childMap))
-        | (parent, childMap) <- Map.elems depGroups
-        ]
+    cycleGraph :: Map NodeHashKey (TraceKey, Set NodeHashKey)
+    cycleGraph =
+      foldl' addCycleEdges Map.empty (Map.toList depMap)
+      where
+        addCycleEdges acc (source, targets) =
+          case sourceAsTarget source of
+            Nothing -> acc
+            Just srcKey ->
+              let hk = sourceHashKey source
+                  targetHashes = Set.map targetHashKey targets
+               in Map.insertWith (\(kOld, sOld) (_, sNew) -> (kOld, Set.union sOld sNew)) hk (srcKey, targetHashes) acc
 
     depEdgeCount = foldl' (\acc s -> acc + count s) 0 depMap
     depSizeErrors = [TooManyDependencies depEdgeCount | depEdgeCount > maxDependencyEdgesPerBatch]
@@ -455,9 +448,8 @@ mergeBuildTracesWithDeps traces deps =
       [ DependencyCycle cycleKeys
       | Graph.CyclicSCC nodes <-
           Graph.stronglyConnComp
-            [ (targetNode, hk, Map.keys childMap)
-            | (hk, (source, childMap)) <- Map.toList depGroups,
-              Just targetNode <- [sourceAsTarget source]
+            [ (srcKey, hk, Set.toList targetHashes)
+            | (hk, (srcKey, targetHashes)) <- Map.toList cycleGraph
             ],
         Just cycleKeys <- [nonEmpty nodes]
       ]

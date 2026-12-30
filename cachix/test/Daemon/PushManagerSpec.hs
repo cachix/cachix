@@ -79,7 +79,7 @@ spec = do
               PushJob.prSkippedPaths = mempty
             }
 
-    it "tracks pending build traces on a push job until marked done" $ do
+    it "tracks explicit BuildTraceState transitions on a push job" $ do
       let drv = fromMaybe (panic "bad drv") (parseDerivationBasename "00000000000000000000000000000001-ca.drv")
           outName = fromMaybe (panic "bad out") (parseOutputName "out")
           outBase = fromMaybe (panic "bad base") (parseBasename "11111111111111111111111111111111-ca")
@@ -89,10 +89,16 @@ spec = do
               { BuildTrace.rcTraces = Map.singleton tk (BuildTrace (BuildTraceKey drv outName) (BuildTraceValue outBase []))
               }
       initPushJob <- PushJob.new (requestFor ["foo"])
+      PushJob.buildTraceState initPushJob `shouldBe` TracesUnplanned
       PushJob.hasPendingTraces initPushJob `shouldBe` False
-      let withChain = PushJob.setBuildTraceChain chain initPushJob
+      preResolvedJob <- PushJob.newWithResolvedTraces (requestFor ["foo"]) chain
+      PushJob.buildTraceState preResolvedJob `shouldBe` TracesPreResolved chain
+      PushJob.hasPendingTraces preResolvedJob `shouldBe` False
+      let withChain = PushJob.setPlannedTraces chain initPushJob
+      PushJob.buildTraceState withChain `shouldBe` TracesPending chain
       PushJob.hasPendingTraces withChain `shouldBe` True
       let done = PushJob.markBuildTracesDone withChain
+      PushJob.buildTraceState done `shouldBe` TracesDone
       PushJob.hasPendingTraces done `shouldBe` False
 
     it "marks paths as failed" $
@@ -136,22 +142,6 @@ spec = do
               PushJob.prPushedPaths = Set.fromList ["foo"],
               PushJob.prSkippedPaths = mempty
             }
-
-    it "tracks pending build traces on a push job until marked done" $ do
-      let drv = fromMaybe (panic "bad drv") (parseDerivationBasename "00000000000000000000000000000001-ca.drv")
-          outName = fromMaybe (panic "bad out") (parseOutputName "out")
-          outBase = fromMaybe (panic "bad base") (parseBasename "11111111111111111111111111111111-ca")
-          tk = V3.BuildTraces.TraceKey drv outName
-          chain =
-            BuildTrace.emptyResolvedChain
-              { BuildTrace.rcTraces = Map.singleton tk (BuildTrace (BuildTraceKey drv outName) (BuildTraceValue outBase []))
-              }
-      initPushJob <- PushJob.new (requestFor ["foo"])
-      PushJob.hasPendingTraces initPushJob `shouldBe` False
-      let withChain = PushJob.setBuildTraceChain chain initPushJob
-      PushJob.hasPendingTraces withChain `shouldBe` True
-      let done = PushJob.markBuildTracesDone withChain
-      PushJob.hasPendingTraces done `shouldBe` False
 
   describe "push manager" $ do
     it "queues push jobs " $ inPushManager $ do

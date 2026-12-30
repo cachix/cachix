@@ -12,6 +12,7 @@ module Cachix.Client.V3
   ( PublicAPIV3,
     v3Client,
     runV3,
+    v3FailureToRetryAction,
     renderCode,
     renderWarning,
     renderFailure,
@@ -36,7 +37,12 @@ import Cachix.API.V3.Response
     RetryAfter (..),
     Success,
   )
-import Cachix.Client.Retry (retryHttp)
+import Cachix.Client.Retry
+  ( clientErrorToRetryAction,
+    httpRetryPolicy,
+    overrideDelayWithRetryAfterSeconds,
+  )
+import Control.Retry (RetryAction (..), retryingDynamic)
 import Data.Text qualified as T
 import Data.Type.Equality (type (~))
 import Data.UUID qualified as UUID
@@ -54,12 +60,29 @@ v3Client :: V3.API (AsClientT ClientM)
 v3Client = fromServant $ client (Proxy @PublicAPIV3)
 
 -- | Execute a v3 API request with the standard HTTP retry policy.
+--
+-- Retries transient transport/HTTP 'ClientError's (via
+-- 'clientErrorToRetryAction') as well as retryable v3 'FailureResponse's
+-- ('RateLimited', 'Unavailable', and 'Internal'), honoring server
+-- @Retry-After@ delays.
 runV3 ::
   ClientEnv ->
   ClientM (Either (FailureResponse w nf e) (Success w a)) ->
   IO (Either ClientError (Either (FailureResponse w nf e) (Success w a)))
 runV3 clientEnv req =
-  retryHttp $ withClientM req clientEnv pure
+  retryingDynamic httpRetryPolicy checkResult $ const $ withClientM req clientEnv pure
+  where
+    checkResult _ (Left err) = clientErrorToRetryAction err
+    checkResult _ (Right (Left FailureResponse {failureReason})) = v3FailureToRetryAction failureReason
+    checkResult _ (Right (Right _)) = pure DontRetry
+
+-- | Decide whether a decoded v3 'Failure' should be retried.
+v3FailureToRetryAction :: (MonadIO m) => Failure nf e -> m RetryAction
+v3FailureToRetryAction = \case
+  RateLimited (RetryAfter secs) -> overrideDelayWithRetryAfterSeconds (fromIntegral secs)
+  Unavailable (RetryAfter secs) -> overrideDelayWithRetryAfterSeconds (fromIntegral secs)
+  Internal -> pure ConsultPolicy
+  _ -> pure DontRetry
 
 -- | Render a known or unknown v3 error or warning code as human-readable text.
 renderCode :: (Code c) => OrUnknown c -> Text

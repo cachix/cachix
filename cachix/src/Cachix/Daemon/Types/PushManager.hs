@@ -7,6 +7,7 @@ module Cachix.Daemon.Types.PushManager
     PushManager (..),
     PushJobStore,
     PushJob (..),
+    BuildTraceState (..),
     JobStatus (..),
     JobStats (..),
     PushResult (..),
@@ -129,6 +130,20 @@ instance Katip.KatipContext PushManager where
 data JobStatus = Queued | Running | Completed | Failed
   deriving stock (Eq, Show)
 
+-- | Explicit lifecycle of build-trace resolution and publishing for a 'PushJob'.
+data BuildTraceState
+  = -- | Newly queued job; build traces have not been planned yet.
+    TracesUnplanned
+  | -- | Build traces were already resolved before queueing; skip re-walking
+    -- derivations during closure resolution, then validate and prune.
+    TracesPreResolved BuildTrace.ResolvedChain
+  | -- | Build traces are pruned to valid outputs and waiting to be published
+    -- after all NAR uploads finish.
+    TracesPending BuildTrace.ResolvedChain
+  | -- | Build trace publishing is not needed or has completed.
+    TracesDone
+  deriving stock (Eq, Show)
+
 -- | A push request that has been queued for processing.
 data PushJob = PushJob
   { -- | A unique identifier for this push request.
@@ -143,10 +158,8 @@ data PushJob = PushJob
     pushResult :: PushResult,
     -- | Timing stats for the push job.
     pushStats :: JobStats,
-    -- | Resolved build traces and dependencies to publish after NAR uploads complete.
-    pushBuildTraceChain :: Maybe BuildTrace.ResolvedChain,
-    -- | Whether this job still needs to publish its resolved build traces before completing.
-    pushTracesPending :: Bool
+    -- | Explicit build-trace lifecycle state for this job.
+    pushBuildTraceState :: BuildTraceState
   }
   deriving stock (Eq, Show)
 

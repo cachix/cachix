@@ -25,11 +25,11 @@ spec = do
         decodeRequest = eitherDecode @PublishRequest
 
     it "defaults omitted signatures to an empty list" $
-      (map (signaturesOf . (\Trace {value} -> value)) . fromMaybe [] . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}"))
+      (maybe [] (map (signaturesOf . (\Trace {value} -> value))) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}"))
         `shouldBe` Right [[]]
 
     it "accepts an empty list of signatures" $
-      (map (signaturesOf . (\Trace {value} -> value)) . fromMaybe [] . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
+      (maybe [] (map (signaturesOf . (\Trace {value} -> value))) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
         `shouldBe` Right [[]]
 
     it "allows omitting build_traces for dependency-only requests" $
@@ -98,6 +98,33 @@ spec = do
       case makeBuildTraceBatch [sameHash1, sameHash2] of
         Left (ConflictingDerivationPath _ 0 1 :| []) -> pure ()
         other -> expectationFailure ("expected ConflictingDerivationPath, got: " <> show other)
+
+    it "preserves distinct drv suffixes in dependencies while detecting self-loops and cycles by hash" $ do
+      let drvA1 = fromMaybe (panic "bad drvA1") $ StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv"
+          drvA2 = fromMaybe (panic "bad drvA2") $ StorePath.parseDerivationBasename "00000000000000000000000000000001-b.drv"
+          drvB1 = fromMaybe (panic "bad drvB1") $ StorePath.parseDerivationBasename "00000000000000000000000000000002-a.drv"
+          drvB2 = fromMaybe (panic "bad drvB2") $ StorePath.parseDerivationBasename "00000000000000000000000000000002-b.drv"
+          outName = fromMaybe (panic "bad out") $ StorePath.parseOutputName "out"
+          keyA1 = TraceKey drvA1 outName
+          keyA2 = TraceKey drvA2 outName
+          keyB1 = TraceKey drvB1 outName
+          srcA1 = SourceTrace drvA1 outName
+          srcB1 = SourceTrace drvB1 outName
+          srcB2 = SourceTrace drvB2 outName
+          -- Differing target suffixes and differing source suffixes sharing a drv_hash are preserved.
+          entry1 = DependencyEntry srcB1 (DependencyTargets (Just [keyA1, keyA2]))
+          entry2 = DependencyEntry srcB2 (DependencyTargets (Just [keyA1]))
+      case makeBuildTraceBatchWithDeps [] [entry1, entry2] of
+        Left errs -> expectationFailure (show errs)
+        Right batch ->
+          buildTraceBatchDependencies batch `shouldBe` [entry1, entry2]
+      -- Self-loop across differing suffixes with the same drv_hash is rejected.
+      makeBuildTraceBatchWithDeps [] [DependencyEntry srcA1 (DependencyTargets (Just [keyA2]))]
+        `shouldBe` Left (pure (SelfDependency srcA1 0 0))
+      -- Cycle across differing suffixes with the same drv_hash is rejected.
+      case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA1 (DependencyTargets (Just [keyB1])), DependencyEntry srcB2 (DependencyTargets (Just [keyA2]))] of
+        Left (DependencyCycle _ :| []) -> pure ()
+        other -> expectationFailure ("expected cycle error, got: " <> show other)
 
   describe "MissingTracesBatch" $ do
     it "deduplicates keys and enforces the limit" $ do

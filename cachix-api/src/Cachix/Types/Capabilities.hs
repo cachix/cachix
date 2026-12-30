@@ -109,8 +109,7 @@ data CapabilityDeprecation = CapabilityDeprecation
 
 instance FromJSON CapabilityDeprecation where
   parseJSON = withObject "CapabilityDeprecation" $ \obj ->
-    CapabilityDeprecation
-      <$> (fromMaybe False <$> obj .:? "deprecated")
+    (CapabilityDeprecation . fromMaybe False <$> obj .:? "deprecated")
       <*> obj .:? "sunset"
       <*> obj .:? "message"
       <*> obj .:? "docs_url"

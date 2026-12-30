@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   Credentials in environment variables and `cachix.dhall` still take precedence.
 - If you’ve configured a default SecretSpec provider, `cachix authtoken` and `cachix generate-keypair` save credentials there automatically.
   Use `--no-secretspec` to save them in `cachix.dhall` or `--secretspec` to require SecretSpec.
-- Publish content-addressed derivation build traces (`build-trace-v2`) and 1-hop dependency edges via the `/api/v3-alpha` API when supported by the server (`publish-build-traces-alpha` and `build-trace-dependencies-alpha` capabilities), across `cachix push`, `cachix daemon`, `cachix watch-exec`, `cachix watch-store`, and `cachix pin` (`buildTraceRoots`).
+- Publish content-addressed derivation build traces (`build-trace-v2`) and 1-hop dependency edges via the `/api/v3-alpha` API when supported by the server (`publish-build-traces-alpha` and `build-trace-dependencies-alpha` capabilities), across `cachix push`, `cachix daemon`, `cachix watch-exec`, and `cachix watch-store`.
 - Surface deduplicated API deprecation and sunset notices from RFC 9745/8594 headers, V3 response warnings, and capability metadata.
 
 ### Changed

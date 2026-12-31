@@ -34,11 +34,11 @@ mkDerivation {
     http-types immortal inline-c-cpp katip lukko lzma-conduit
     megaparsec microlens netrc network nix-narinfo optparse-applicative
     pqueue pretty-terminal prettyprinter process protolude ram
-    resourcet retry safe-exceptions secretspec-ipc servant
-    servant-auth servant-auth-client servant-client servant-conduit stm
-    stm-chans stm-conduit systemd temporary text time toml-parser
-    transformers unix unliftio unliftio-core unordered-containers
-    uri-bytestring uuid vector versions websockets wuss
+    resourcet retry safe-exceptions secretspec-ipc servant servant-auth
+    servant-auth-client servant-client servant-conduit stm stm-chans
+    stm-conduit systemd temporary text time toml-parser transformers
+    unix unliftio unliftio-core unordered-containers uri-bytestring
+    uuid vector versions websockets wuss
   ];
   libraryPkgconfigDepends = [ nix ];
   executableHaskellDepends = [

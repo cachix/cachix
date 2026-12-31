@@ -2,6 +2,7 @@
 
 module DeprecationSpec (spec) where
 
+import Cachix.API.Deprecation (DeprecationInfo (..))
 import Cachix.API.V3.Codes
   ( CommonWarning (..),
     OrUnknown (..),
@@ -30,6 +31,17 @@ spec :: Spec
 spec = describe "Cachix.Client.Deprecation" $ do
   let t0 = UTCTime (fromGregorian 2026 6 1) 0
       sunTime = UTCTime (fromGregorian 2026 9 1) 0
+
+  it "renders a concise human-readable notice" $ do
+    let info =
+          DeprecationInfo
+            { deprecatedAt = Just t0,
+              sunsetAt = Just sunTime,
+              deprecationUrl = Just "https://docs.cachix.org/api/v3",
+              successorUrl = Just "/api/v3/"
+            }
+    renderDeprecationNotice (Just "The /api/v3-alpha/ API") info
+      `shouldBe` "The /api/v3-alpha/ API is deprecated and will be removed on 2026-09-01. Upgrade cachix to use /api/v3/. See https://docs.cachix.org/api/v3."
 
   it "deduplicates identical notices within the cooldown window and re-emits after expiry" $ do
     nowRef <- newIORef t0

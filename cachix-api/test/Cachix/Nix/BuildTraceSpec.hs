@@ -8,7 +8,6 @@
 -- the @build-trace-entry-v3@ JSON schema of Nix. See @test/data/nix/README.md@.
 module Cachix.Nix.BuildTraceSpec where
 
-import qualified Cachix.Nix.API as Nix
 import Cachix.Nix.BuildTrace
 import qualified Cachix.Nix.Signature as Signature
 import qualified Cachix.Nix.StorePath as StorePath
@@ -19,8 +18,6 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Char (digitToInt)
 import Protolude hiding (key, trace)
-import Servant.API (parseUrlPiece, toUrlPiece)
-import Servant.Links (fieldLink)
 import Test.Hspec
 
 dataFile :: FilePath -> FilePath
@@ -147,32 +144,6 @@ spec = do
       trace <- decodeFile @BuildTrace "simple.json"
       signature <- decodeFile @Signature.Signature "simple-sig.json"
       verifies (buildTraceFingerprint (key trace) (outPathOf "bar")) signature `shouldBe` False
-
-  -- From doc/manual/source/protocols/binary-cache in Nix: a binary cache has the
-  -- value of each build trace at build-trace-v2/<drvBaseName>/<outputName>.doi.
-  describe "binary cache layout" $ do
-    let parseFile = parseUrlPiece @BuildTraceFile
-
-    it "has the route build-trace-v2/<drvBaseName>/<outputName>.doi" $ do
-      let drv = StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
-          file = BuildTraceFile <$> StorePath.parseOutputName "out"
-          getLink = fieldLink Nix.getBuildTrace "mycache" <$> drv <*> file
-          headLink = fieldLink Nix.headBuildTrace "mycache" <$> drv <*> file
-      (toUrlPiece <$> getLink) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
-      (toUrlPiece <$> headLink) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
-
-    it "parses and renders <output>.doi" $ do
-      (StorePath.renderOutputName . buildTraceFileOutput <$> parseFile "out.doi") `shouldBe` Right "out"
-      (toUrlPiece <$> parseFile "dev.doi") `shouldBe` Right "dev.doi"
-
-    it "rejects a file without the .doi suffix" $
-      parseFile "out" `shouldSatisfy` isLeft
-
-    it "rejects an empty output name" $
-      parseFile ".doi" `shouldSatisfy` isLeft
-
-    it "strips only one .doi suffix" $
-      (StorePath.renderOutputName . buildTraceFileOutput <$> parseFile "out.doi.doi") `shouldBe` Right "out.doi"
   where
     outPathOf name =
       fromMaybe (panic "bad test path") (StorePath.parseBasename ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-" <> name))

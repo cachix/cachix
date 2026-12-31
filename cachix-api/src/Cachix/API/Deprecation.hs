@@ -1,8 +1,8 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 
--- | HTTP deprecation and sunset header formatting and parsing.
+-- | HTTP deprecation and sunset header parsing.
 --
--- Implements:
+-- Implements parsing for:
 --
 -- * RFC 9745: @Deprecation@ header using HTTP Structured Field Date
 --   (@\@<unix-timestamp>@), with fallback parsing for legacy @true@ and
@@ -12,17 +12,9 @@
 --   @rel="successor-version"@.
 module Cachix.API.Deprecation
   ( DeprecationInfo (..),
-    deprecationHeaderName,
-    sunsetHeaderName,
-    linkHeaderName,
-    formatDeprecationHeader,
     parseDeprecationHeader,
-    formatSunsetHeader,
     parseSunsetHeader,
-    formatLinkHeader,
-    deprecationHeaders,
     parseDeprecationHeaders,
-    renderDeprecationNotice,
   )
 where
 
@@ -31,8 +23,8 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.List (lookup)
 import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
-import Data.Time.Format (defaultTimeLocale, formatTime, parseTimeM)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+import Data.Time.Format (defaultTimeLocale, parseTimeM)
 import Protolude
 
 -- | Lifecycle metadata describing a deprecated HTTP endpoint.
@@ -48,17 +40,6 @@ data DeprecationInfo = DeprecationInfo
   }
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
-
-deprecationHeaderName, sunsetHeaderName, linkHeaderName :: ByteString
-deprecationHeaderName = "Deprecation"
-sunsetHeaderName = "Sunset"
-linkHeaderName = "Link"
-
--- | Format a UTC timestamp as an RFC 9745 HTTP Structured Field Date:
--- @\@<unix-seconds>@.
-formatDeprecationHeader :: UTCTime -> ByteString
-formatDeprecationHeader t =
-  "@" <> BS8.pack (show (floor (utcTimeToPOSIXSeconds t) :: Integer))
 
 -- | Parse an RFC 9745 @Deprecation@ header value.
 --
@@ -87,30 +68,12 @@ parseDeprecationHeader raw =
     parseSignedInt ds | not (null ds) && all isDigit ds = readMaybe ds
     parseSignedInt _ = Nothing
 
--- | Format a UTC timestamp as an RFC 8594 @Sunset@ IMF-fixdate header value.
-formatSunsetHeader :: UTCTime -> ByteString
-formatSunsetHeader = BS8.pack . formatTime defaultTimeLocale "%a, %d %b %Y %H:%M:%S GMT"
-
 -- | Parse an RFC 8594 @Sunset@ header value (IMF-fixdate or ISO-8601 fallback).
 parseSunsetHeader :: ByteString -> Maybe UTCTime
 parseSunsetHeader raw =
   parseHttpDate str <|> parseIso8601 str
   where
     str = BS8.unpack (trimBS raw)
-
--- | Format a single RFC 8288 @Link@ header value.
-formatLinkHeader :: Text -> Text -> ByteString
-formatLinkHeader url rel = encodeUtf8 ("<" <> url <> ">; rel=\"" <> rel <> "\"")
-
--- | Render RFC 9745 / RFC 8594 / RFC 8288 response headers for a deprecated route.
-deprecationHeaders :: DeprecationInfo -> [(ByteString, ByteString)]
-deprecationHeaders DeprecationInfo {deprecatedAt, sunsetAt, deprecationUrl, successorUrl} =
-  catMaybes
-    [ Just (deprecationHeaderName, maybe "true" formatDeprecationHeader deprecatedAt),
-      (\t -> (sunsetHeaderName, formatSunsetHeader t)) <$> sunsetAt,
-      (\u -> (linkHeaderName, formatLinkHeader u "deprecation")) <$> deprecationUrl,
-      (\u -> (linkHeaderName, formatLinkHeader u "successor-version")) <$> successorUrl
-    ]
 
 -- | Parse deprecation metadata from raw HTTP response headers.
 -- Returns 'Nothing' when neither @Deprecation@ nor @Sunset@ is present.
@@ -131,28 +94,6 @@ parseDeprecationHeaders headers = do
         deprecationUrl = lookup "deprecation" links,
         successorUrl = lookup "successor-version" links
       }
-
--- | Render a concise human-readable warning message for CLI display.
-renderDeprecationNotice :: Maybe Text -> DeprecationInfo -> Text
-renderDeprecationNotice mTarget DeprecationInfo {sunsetAt, deprecationUrl, successorUrl} =
-  subject
-    <> sunsetPart
-    <> "."
-    <> successorPart
-    <> docsPart
-  where
-    subject = case mTarget of
-      Just target -> target <> " is deprecated"
-      Nothing -> "This Cachix API endpoint is deprecated"
-    sunsetPart = case sunsetAt of
-      Just t -> " and will be removed on " <> Text.pack (formatTime defaultTimeLocale "%Y-%m-%d" t)
-      Nothing -> ""
-    successorPart = case successorUrl of
-      Just next -> " Upgrade cachix to use " <> next <> "."
-      Nothing -> " Upgrade cachix to the latest version."
-    docsPart = case deprecationUrl of
-      Just url -> " See " <> url <> "."
-      Nothing -> ""
 
 parseHttpDate :: [Char] -> Maybe UTCTime
 parseHttpDate s =

@@ -14,13 +14,13 @@ module Cachix.Client.Deprecation
     inspectResponseHeaders,
     emitV3Warnings,
     emitCapabilityDeprecations,
+    renderDeprecationNotice,
   )
 where
 
 import Cachix.API.Deprecation
   ( DeprecationInfo (..),
     parseDeprecationHeaders,
-    renderDeprecationNotice,
   )
 import Cachix.API.V3.Codes
   ( Code (..),
@@ -100,6 +100,28 @@ endpointDeprecationKey :: Maybe UTCTime -> Maybe Text -> Text
 endpointDeprecationKey mSunset mDocs =
   "endpoint-deprecated:"
     <> T.intercalate "|" [fromMaybe "" mDocs, maybe "" show mSunset]
+
+-- | Render a concise human-readable warning message for CLI display.
+renderDeprecationNotice :: Maybe Text -> DeprecationInfo -> Text
+renderDeprecationNotice mTarget DeprecationInfo {sunsetAt, deprecationUrl, successorUrl} =
+  subject
+    <> sunsetPart
+    <> "."
+    <> successorPart
+    <> docsPart
+  where
+    subject = case mTarget of
+      Just target -> target <> " is deprecated"
+      Nothing -> "This Cachix API endpoint is deprecated"
+    sunsetPart = case sunsetAt of
+      Just t -> " and will be removed on " <> T.pack (formatTime defaultTimeLocale "%Y-%m-%d" t)
+      Nothing -> ""
+    successorPart = case successorUrl of
+      Just next -> " Upgrade cachix to use " <> next <> "."
+      Nothing -> " Upgrade cachix to the latest version."
+    docsPart = case deprecationUrl of
+      Just url -> " See " <> url <> "."
+      Nothing -> ""
 
 -- | Inspect HTTP response headers for RFC 9745 @Deprecation@ and RFC 8594
 -- @Sunset@ signals and emit at most one deduplicated notice per deprecation

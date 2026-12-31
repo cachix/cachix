@@ -21,15 +21,15 @@ spec = do
   -- schema of Nix, in snake case. Nix requires both fields.
   describe "PublishRequest" $ do
     let request :: BSL.ByteString -> BSL.ByteString
-        request traceValue = "{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":" <> traceValue <> "}]}"
+        request traceValue = "{\"build_traces\":[{\"key\":{\"drv_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":" <> traceValue <> "}]}"
         decodeRequest = eitherDecode @PublishRequest
 
     it "defaults omitted signatures to an empty list" $
-      (maybe [] (map (signaturesOf . (\Trace {value} -> value))) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}"))
+      (maybe [] (map (signaturesOf . (\Trace {value} -> value))) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\"}"))
         `shouldBe` Right [[]]
 
     it "accepts an empty list of signatures" $
-      (maybe [] (map (signaturesOf . (\Trace {value} -> value))) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
+      (maybe [] (map (signaturesOf . (\Trace {value} -> value))) . (\PublishRequest {buildTraces} -> buildTraces) <$> decodeRequest (request "{\"out_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\",\"signatures\":[]}"))
         `shouldBe` Right [[]]
 
     it "allows omitting build_traces for dependency-only requests" $
@@ -60,11 +60,11 @@ spec = do
 
     it "encodes the v3 request body in snake case" $
       (encode <$> makeBuildTraceBatch (samples [("out", "a")]))
-        `shouldBe` Right "{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[]}}]}"
+        `shouldBe` Right "{\"build_traces\":[{\"key\":{\"drv_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[]}}]}"
 
     it "encodes a signature with its key name" $
       (encode <$> makeBuildTraceBatch [signedBy "cache-1" trace | trace <- samples [("out", "a")]])
-        `shouldBe` Right ("{\"build_traces\":[{\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[{\"key_name\":\"cache-1\",\"sig\":\"" <> BSL.replicate 86 65 <> "==\"}]}}]}")
+        `shouldBe` Right ("{\"build_traces\":[{\"key\":{\"drv_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"out\"},\"value\":{\"out_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-a\",\"signatures\":[{\"key_name\":\"cache-1\",\"sig\":\"" <> BSL.replicate 86 65 <> "==\"}]}}]}")
 
     it "validates and encodes trace and output dependencies" $ do
       let drvA = fromMaybe (panic "bad drvA") $ StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv"
@@ -92,7 +92,7 @@ spec = do
       case makeBuildTraceBatchWithDeps [] [DependencyEntry srcA (DependencyTargets (Just [keyB])), DependencyEntry srcB (DependencyTargets (Just [keyA]))] of
         Left (DependencyCycle _ :| []) -> pure ()
         other -> expectationFailure ("expected cycle error, got: " <> show other)
-      -- Same drv_hash with different drv_path suffix rejected as ConflictingDerivationPath
+      -- Same drv_hash with different drv_basename suffix rejected as ConflictingDerivationPath
       let sameHash1 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-a.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
           sameHash2 = fromMaybe (panic "bad") $ Trace <$> (TraceKey <$> StorePath.parseDerivationBasename "00000000000000000000000000000001-b.drv" <*> StorePath.parseOutputName "out") <*> (TraceValue <$> StorePath.parseBasename "00000000000000000000000000000001-out" <*> pure [])
       case makeBuildTraceBatch [sameHash1, sameHash2] of
@@ -141,7 +141,7 @@ spec = do
   describe "BuildTraceResults" $ do
     let decodeResults :: BSL.ByteString -> Either [Char] BuildTraceResults
         decodeResults = eitherDecode
-        keyJson output = "\"key\":{\"drv_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"" <> output <> "\"}"
+        keyJson output = "\"key\":{\"drv_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv\",\"output_name\":\"" <> output <> "\"}"
         withOutcome output outcome = "{" <> keyJson output <> ",\"outcome\":\"" <> outcome <> "\"}"
         stored output = withOutcome output "stored"
         rejected errors = "{" <> keyJson "out" <> ",\"outcome\":\"rejected\",\"errors\":[" <> BSL.intercalate "," errors <> "]}"
@@ -154,8 +154,8 @@ spec = do
           first (\(mismatch :| _) -> renderResultsMismatch mismatch) (Map.elems <$> matchBuildTraceResults batch results)
 
     it "decodes and encodes each outcome" $ do
-      let conflictField = ",\"existing_out_path\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\""
-          conflict = maybeToList ((\existing -> KeyConflict {existingOutPath = existing}) <$> StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo")
+      let conflictField = ",\"existing_out_basename\":\"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo\""
+          conflict = maybeToList ((\existing -> KeyConflict {existingOutBasename = existing}) <$> StorePath.parseBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo")
           roundTrips json expected = do
             outcomes ["out"] json `shouldBe` Right expected
             (decodeResults . encode =<< decodeResults json) `shouldBe` decodeResults json
@@ -180,7 +180,7 @@ spec = do
       let errorsOf json = concatMap (\case OutcomeRejected errors -> toList errors; _ -> []) <$> outcomes ["out"] (response [rejected [json]])
       errorsOf (failure "other" ",\"since\":3") `shouldBe` Right [Unknown RawError {code = "other", message = "Text.", fields = Map.singleton "since" (Number 3)}]
       errorsOf (failure "key_conflict" "") `shouldBe` Right [Unknown RawError {code = "key_conflict", message = "Text.", fields = mempty}]
-      errorsOf (failure "key_conflict" ",\"existing_out_path\":3") `shouldBe` Right [Unknown RawError {code = "key_conflict", message = "Text.", fields = Map.singleton "existing_out_path" (Number 3)}]
+      errorsOf (failure "key_conflict" ",\"existing_out_basename\":3") `shouldBe` Right [Unknown RawError {code = "key_conflict", message = "Text.", fields = Map.singleton "existing_out_basename" (Number 3)}]
 
     it "rejects a rejection without errors, and two results for one key" $
       for_ [["{" <> keyJson "out" <> ",\"outcome\":\"rejected\"}"], [rejected []], [stored "out", stored "out"]] $ \results ->

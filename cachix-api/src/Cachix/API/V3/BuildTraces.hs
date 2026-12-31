@@ -15,9 +15,9 @@
 -- > {
 -- >   "build_traces": [
 -- >     {
--- >       "key": {"drv_path": "<hash>-hello.drv", "output_name": "out"},
+-- >       "key": {"drv_basename": "<hash>-hello.drv", "output_name": "out"},
 -- >       "value": {
--- >         "out_path": "<hash>-hello",
+-- >         "out_basename": "<hash>-hello",
 -- >         "signatures": [{"key_name": "mycache.cachix.org-1", "sig": "<base64>"}]
 -- >       }
 -- >     }
@@ -26,7 +26,7 @@
 --
 -- The @data@ field of the response has one result for each key:
 --
--- > {"results": [{"key": {"drv_path": "<hash>-hello.drv", "output_name": "out"}, "outcome": "stored"}]}
+-- > {"results": [{"key": {"drv_basename": "<hash>-hello.drv", "output_name": "out"}, "outcome": "stored"}]}
 --
 -- The types 'PublishRequest', 'PublishResponse', and 'TraceResult' have the same
 -- structure as this JSON. The types 'BuildTraceBatch' and 'BuildTraceResults'
@@ -168,11 +168,11 @@ data PublishResponse = PublishResponse
 --
 -- Encodes as a tagged JSON object using @kind@:
 --
--- * @{"kind": "trace", "drv_path": "...", "output_name": "out"}@
--- * @{"kind": "output", "out_path": "..."}@
+-- * @{"kind": "trace", "drv_basename": "...", "output_name": "out"}@
+-- * @{"kind": "output", "out_basename": "..."}@
 data DependencySource
-  = SourceTrace {drvPath :: DerivationBasename, outputName :: OutputName}
-  | SourceOutput {outPath :: Basename}
+  = SourceTrace {drvBasename :: DerivationBasename, outputName :: OutputName}
+  | SourceOutput {outBasename :: Basename}
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
 
@@ -235,24 +235,24 @@ data Trace = Trace {key :: TraceKey, value :: TraceValue}
   deriving (ToJSON, FromJSON) via Wire Trace
 
 -- | The output of a derivation that a build trace is about.
-data TraceKey = TraceKey {drvPath :: DerivationBasename, outputName :: OutputName}
+data TraceKey = TraceKey {drvBasename :: DerivationBasename, outputName :: OutputName}
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
   deriving (ToJSON, FromJSON) via Wire TraceKey
 
 -- | The store path of the output, with optional signatures.
 --
--- @out_path@ is required. @signatures@ is optional and defaults to an empty
+-- @out_basename@ is required. @signatures@ is optional and defaults to an empty
 -- list (managed caches sign entries automatically). Read the signatures with
 -- 'signaturesOf'.
-data TraceValue = TraceValue {outPath :: Basename, signatures :: [TraceSignature]}
+data TraceValue = TraceValue {outBasename :: Basename, signatures :: [TraceSignature]}
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
   deriving (ToJSON) via Wire TraceValue
 
 instance FromJSON TraceValue where
   parseJSON = withObject "TraceValue" $ \obj ->
-    TraceValue <$> obj .: "out_path" <*> (fromMaybe [] <$> obj .:? "signatures")
+    TraceValue <$> obj .: "out_basename" <*> (fromMaybe [] <$> obj .:? "signatures")
 
 -- | A signature of a build trace, and the name of the key that made it. This is a
 -- 'Signature' with field names in snake case.
@@ -280,12 +280,12 @@ data TraceOutcome = Stored | Rejected
 -- | The key in the syntax that Nix uses for an output of a derivation:
 -- @\<hash\>-hello.drv^out@. For messages.
 renderKey :: TraceKey -> Text
-renderKey TraceKey {drvPath, outputName} = renderDerivationBasename drvPath <> "^" <> renderOutputName outputName
+renderKey TraceKey {drvBasename, outputName} = renderDerivationBasename drvBasename <> "^" <> renderOutputName outputName
 
 renderDependencySource :: DependencySource -> Text
 renderDependencySource = \case
-  SourceTrace {drvPath, outputName} -> renderKey (TraceKey drvPath outputName)
-  SourceOutput {outPath} -> renderBasename outPath
+  SourceTrace {drvBasename, outputName} -> renderKey (TraceKey drvBasename outputName)
+  SourceOutput {outBasename} -> renderBasename outBasename
 
 -- | The signatures of a build trace.
 signaturesOf :: TraceValue -> [TraceSignature]
@@ -356,19 +356,19 @@ mergeBuildTracesWithDeps traces deps =
   )
   where
     traceHashKey :: TraceKey -> (StorePathHashPart, OutputName)
-    traceHashKey TraceKey {drvPath, outputName} = (derivationBasenameHash drvPath, outputName)
+    traceHashKey TraceKey {drvBasename, outputName} = (derivationBasenameHash drvBasename, outputName)
 
     sourceHashKey :: DependencySource -> NodeHashKey
     sourceHashKey = \case
-      SourceTrace {drvPath, outputName} -> HashTrace (derivationBasenameHash drvPath) outputName
-      SourceOutput {outPath} -> HashOutput (basenameHash outPath)
+      SourceTrace {drvBasename, outputName} -> HashTrace (derivationBasenameHash drvBasename) outputName
+      SourceOutput {outBasename} -> HashOutput (basenameHash outBasename)
 
     targetHashKey :: TraceKey -> NodeHashKey
-    targetHashKey TraceKey {drvPath, outputName} = HashTrace (derivationBasenameHash drvPath) outputName
+    targetHashKey TraceKey {drvBasename, outputName} = HashTrace (derivationBasenameHash drvBasename) outputName
 
     sourceAsTarget :: DependencySource -> Maybe TraceKey
     sourceAsTarget = \case
-      SourceTrace {drvPath, outputName} -> Just (TraceKey drvPath outputName)
+      SourceTrace {drvBasename, outputName} -> Just (TraceKey drvBasename outputName)
       SourceOutput {} -> Nothing
 
     -- Keyed by (drv_hash, output_name) to match the database unique constraint.
@@ -376,24 +376,24 @@ mergeBuildTracesWithDeps traces deps =
     insert (found, merged) (position, Trace {key, value = new}) =
       let hk = traceHashKey key
        in case Map.lookup hk merged of
-            Just (first', existingKey, old@TraceValue {outPath})
+            Just (first', existingKey, old@TraceValue {outBasename})
               | existingKey /= key ->
                   (found <> [ConflictingDerivationPath key first' position], merged)
-              | outPath /= newOutPath ->
+              | outBasename /= newOutPath ->
                   (found <> [ConflictingOutputs key first' position], merged)
               | otherwise ->
                   ( found,
                     Map.insert
                       hk
-                      (first', existingKey, TraceValue {outPath, signatures = distinct (signaturesOf old <> signaturesOf new)})
+                      (first', existingKey, TraceValue {outBasename, signatures = distinct (signaturesOf old <> signaturesOf new)})
                       merged
                   )
             Nothing ->
               ( found,
-                Map.insert hk (position, key, TraceValue {outPath = newOutPath, signatures = distinct (signaturesOf new)}) merged
+                Map.insert hk (position, key, TraceValue {outBasename = newOutPath, signatures = distinct (signaturesOf new)}) merged
               )
       where
-        TraceValue {outPath = newOutPath} = new
+        TraceValue {outBasename = newOutPath} = new
     distinct = Set.toAscList . Set.fromList
     sizeErrors = [TooManyTraces (count entries) | count entries > maxBuildTracesPerBatch]
     signatureErrors =

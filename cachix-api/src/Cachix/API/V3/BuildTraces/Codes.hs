@@ -57,11 +57,11 @@ instance Code PublishPrecondition where
 -- store the other build traces.
 data BuildTraceError
   = -- | The cache already has a build trace for this key, with a different output
-    -- path. The field has the output path that the cache keeps.
-    KeyConflict {existingOutPath :: Basename}
+    -- path. The field has the output basename that the cache keeps.
+    KeyConflict {existingOutBasename :: Basename}
   | -- | The cache already has a build trace for the same derivation hash and
     -- output name, with a different derivation basename.
-    DerivationConflict {existingDrvPath :: DerivationBasename}
+    DerivationConflict {existingDrvBasename :: DerivationBasename}
   | -- | The build trace has no valid signature from the signing key of the cache.
     InvalidSignature
   deriving stock (Eq, Show, Generic)
@@ -69,6 +69,6 @@ data BuildTraceError
 
 instance Code BuildTraceError where
   codeMessage = \case
-    KeyConflict {existingOutPath} -> "The cache already has a build trace for this key with a different output path: '" <> renderBasename existingOutPath <> "'."
-    DerivationConflict {existingDrvPath} -> "The cache already has a build trace for this derivation hash and output with a different derivation basename: '" <> renderDerivationBasename existingDrvPath <> "'."
+    KeyConflict {existingOutBasename} -> "The cache already has a build trace for this key with a different output path: '" <> renderBasename existingOutBasename <> "'."
+    DerivationConflict {existingDrvBasename} -> "The cache already has a build trace for this derivation hash and output with a different derivation basename: '" <> renderDerivationBasename existingDrvBasename <> "'."
     InvalidSignature -> "The build trace has no valid signature from the cache's signing key."

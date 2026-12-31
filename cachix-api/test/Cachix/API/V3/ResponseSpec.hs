@@ -146,8 +146,8 @@ spec = do
       Known (PublishRouteNotFound RouteNotFound) `roundTrips` []
       Known CacheNotFound {cache = mycache} `roundTrips` ["cache"]
       Known SigningKeyMissing {cache = mycache} `roundTrips` ["cache"]
-      Known KeyConflict {existingOutPath = existing} `roundTrips` ["existing_out_path"]
-      Known DerivationConflict {existingDrvPath = existingDrv} `roundTrips` ["existing_drv_path"]
+      Known KeyConflict {existingOutBasename = existing} `roundTrips` ["existing_out_basename"]
+      Known DerivationConflict {existingDrvBasename = existingDrv} `roundTrips` ["existing_drv_basename"]
       Known InvalidSignature `roundTrips` []
       Known UnknownField {location = body [Member "dry_run"]} `roundTrips` ["location"]
       Known UnknownParameter {location = InQuery "limit"} `roundTrips` ["location"]
@@ -185,13 +185,13 @@ spec = do
       codeName RouteNotFound `shouldBe` "route_not_found"
       map codeName [PublishRouteNotFound RouteNotFound, CacheNotFound {cache = mycache}] `shouldBe` ["route_not_found", "cache_not_found"]
       codeName SigningKeyMissing {cache = mycache} `shouldBe` "signing_key_missing"
-      map codeName [KeyConflict {existingOutPath = existing}, DerivationConflict {existingDrvPath = existingDrv}, InvalidSignature] `shouldBe` ["key_conflict", "derivation_conflict", "invalid_signature"]
+      map codeName [KeyConflict {existingOutBasename = existing}, DerivationConflict {existingDrvBasename = existingDrv}, InvalidSignature] `shouldBe` ["key_conflict", "derivation_conflict", "invalid_signature"]
       map codeName [UnknownField {location = body []}, UnknownParameter {location = InQuery "limit"}] `shouldBe` ["unknown_field", "unknown_parameter"]
       codeName SignatureIgnored {location = body [], keyName} `shouldBe` "signature_ignored"
       map (\problem -> codeName Violation {location = body [], problem, message = "M."}) [Malformed, Missing, Invalid, TooMany {limit = 2, actual = 3}, Conflict {conflictsWith = body []}]
         `shouldBe` ["malformed", "missing", "invalid", "too_many", "conflict"]
-      toJSON (toRawError KeyConflict {existingOutPath = existing})
-        `shouldBe` object ["code" .= ("key_conflict" :: Text), "message" .= codeMessage KeyConflict {existingOutPath = existing}, "existing_out_path" .= ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo" :: Text)]
+      toJSON (toRawError KeyConflict {existingOutBasename = existing})
+        `shouldBe` object ["code" .= ("key_conflict" :: Text), "message" .= codeMessage KeyConflict {existingOutBasename = existing}, "existing_out_basename" .= ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo" :: Text)]
       toJSON (toRawError SignatureIgnored {location = body [Member "build_traces", Index 0], keyName})
         `shouldBe` object ["code" .= ("signature_ignored" :: Text), "message" .= codeMessage SignatureIgnored {location = body [], keyName}, "location" .= object ["in" .= ("body" :: Text), "pointer" .= ("/build_traces/0" :: Text)], "key_name" .= ("mycache-1" :: Text)]
       toJSON (toRawError PayloadTooLarge {limitBytes = 10}) `shouldBe` object ["code" .= ("payload_too_large" :: Text), "message" .= ("The request body exceeds the limit of 10 bytes." :: Text), "limit_bytes" .= (10 :: Int)]
@@ -203,7 +203,7 @@ spec = do
       withWrongField writeCache "resource" (object ["kind" .= ("team" :: Text), "name" .= ("x" :: Text)]) `shouldSatisfy` either (const False) isUnknown
       withWrongField CacheNotFound {cache = mycache} "cache" (Number 3) `shouldSatisfy` either (const False) isUnknown
       withWrongField SigningKeyMissing {cache = mycache} "cache" (Bool True) `shouldSatisfy` either (const False) isUnknown
-      withWrongField KeyConflict {existingOutPath = existing} "existing_out_path" (String "/nix/store/x") `shouldSatisfy` either (const False) isUnknown
+      withWrongField KeyConflict {existingOutBasename = existing} "existing_out_basename" (String "/nix/store/x") `shouldSatisfy` either (const False) isUnknown
       withWrongField UnknownField {location = body []} "location" (String "/x") `shouldSatisfy` either (const False) isUnknown
       withWrongField SignatureIgnored {location = body [], keyName} "key_name" (String "a:b") `shouldSatisfy` either (const False) isUnknown
 

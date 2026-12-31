@@ -94,7 +94,7 @@ spec = do
           <> ",\"type\":\"not_found\"}"
 
     it "summarizes several errors" $
-      case toJSON (ErrorBody @"invalid_request" @Void requestId (capped (violation (body [Member "a"]) Missing :| [violation (InQuery "limit") Invalid])) mempty) of
+      case toJSON (ErrorBody @"invalid_request" @Void requestId (violation (body [Member "a"]) Missing :| [violation (InQuery "limit") Invalid]) mempty) of
         Object obj -> KeyMap.lookup "message" obj `shouldBe` Just (String "The request has 2 errors. See 'errors' for details.")
         _ -> expectationFailure "Expected an object"
 
@@ -105,7 +105,7 @@ spec = do
   describe "Responses" $ do
     it "gives each failure the response of its status, and back" $ do
       let samples =
-            [ (respond (InvalidRequest (capped (violation (body [Member "x", Index 1]) Conflict {conflictsWith = body [Member "x", Index 0]} :| [violation (InHeader "Accept") Invalid]))), 1),
+            [ (respond (InvalidRequest (violation (body [Member "x", Index 1]) Conflict {conflictsWith = body [Member "x", Index 0]} :| [violation (InHeader "Accept") Invalid])), 1),
               (respond (Unauthenticated (Known CredentialExpired)), 2),
               (respond (PaymentRequired (Unknown RawError {code = "plan_limit_reached", message = "M.", fields = mempty})), 3),
               (respond (PermissionDenied (Known writeCache)), 4),
@@ -208,7 +208,7 @@ spec = do
       withWrongField SignatureIgnored {location = body [], keyName} "key_name" (String "a:b") `shouldSatisfy` either (const False) isUnknown
 
     it "keeps a code that it does not know, with its fields" $ do
-      (eitherDecode ("{\"type\":\"failed_precondition\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"cache_archived\",\"message\":\"M.\",\"archived_at\":\"2027-03-01T00:00:00Z\"}]}") :: Either [Char] (ErrorBody "failed_precondition" Void (Capped (OrUnknown PublishPrecondition))))
+      (eitherDecode ("{\"type\":\"failed_precondition\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"cache_archived\",\"message\":\"M.\",\"archived_at\":\"2027-03-01T00:00:00Z\"}]}") :: Either [Char] (ErrorBody "failed_precondition" Void (NonEmpty (OrUnknown PublishPrecondition))))
         `shouldBe` Right (ErrorBody requestId (single (Unknown RawError {code = "cache_archived", message = "M.", fields = Map.singleton "archived_at" (String "2027-03-01T00:00:00Z")})) mempty)
       -- An endpoint knows the common warnings and its own warnings, and no other warnings.
       let ignored = toJSON (toRawError SignatureIgnored {location = body [], keyName})
@@ -224,15 +224,15 @@ spec = do
 
     it "decodes a violation with an unknown code, and a 413 without limit_bytes" $ do
       let location = object ["in" .= ("body" :: Text), "pointer" .= ("/a" :: Text)]
-      (eitherDecode ("{\"type\":\"invalid_request\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"too_long\",\"message\":\"M.\",\"location\":{\"in\":\"body\",\"pointer\":\"/a\"}}]}") :: Either [Char] (ErrorBody "invalid_request" Void (Capped (OrUnknown Violation))))
+      (eitherDecode ("{\"type\":\"invalid_request\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"too_long\",\"message\":\"M.\",\"location\":{\"in\":\"body\",\"pointer\":\"/a\"}}]}") :: Either [Char] (ErrorBody "invalid_request" Void (NonEmpty (OrUnknown Violation))))
         `shouldBe` Right (ErrorBody requestId (single (Unknown RawError {code = "too_long", message = "M.", fields = Map.singleton "location" location})) mempty)
       (eitherDecode ("{\"type\":\"payload_too_large\",\"message\":\"M.\",\"request_id\":" <> nilId <> ",\"errors\":[{\"code\":\"payload_too_large\",\"message\":\"M.\"}]}") :: Either [Char] (ErrorBody "payload_too_large" Void (OrUnknown PayloadLimit)))
         `shouldBe` Right (ErrorBody requestId (Unknown RawError {code = "payload_too_large", message = "M.", fields = mempty}) mempty)
 
-  describe "Capped" $ do
-    it "keeps at most 100 errors and warnings" $ do
-      length (cappedList (capped (0 :| [1 .. 200 :: Int]))) `shouldBe` 100
-      length (warningList (toWarnings (replicate 150 (Known (Common UnknownField {location = body []}))))) `shouldBe` 100
+  describe "Lists" $ do
+    it "does not truncate errors or warnings" $ do
+      length (toList (0 :| [1 .. 200 :: Int])) `shouldBe` 201
+      length (warningList (toWarnings (replicate 150 (Known (Common UnknownField {location = body []}))))) `shouldBe` 150
 
   describe "Success" $ do
     it "encodes a success without empty fields" $ do

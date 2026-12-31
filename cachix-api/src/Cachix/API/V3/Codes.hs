@@ -40,10 +40,7 @@ module Cachix.API.V3.Codes
     GCode,
 
     -- * Lists of errors and warnings
-    Capped,
-    capped,
     single,
-    cappedList,
     Warnings,
     toWarnings,
     commonWarnings,
@@ -248,36 +245,19 @@ instance (Code code) => ToJSON (OrUnknown code) where
 instance (Code code) => FromJSON (OrUnknown code) where
   parseJSON = fmap fromRawError . parseJSON
 
--- | A list with 1 to 100 entries. The limit keeps error responses small.
-newtype Capped a = Capped (NonEmpty a)
-  deriving stock (Eq, Show, Functor, Foldable, Traversable, Generic)
-  deriving anyclass (NFData)
+-- | A list with one entry.
+single :: a -> NonEmpty a
+single entry = entry :| []
 
--- | Keep the first 100 entries and drop the rest.
-capped :: NonEmpty a -> Capped a
-capped (first' :| rest) = Capped (first' :| take 99 rest)
-
-single :: a -> Capped a
-single entry = Capped (entry :| [])
-
-cappedList :: Capped a -> NonEmpty a
-cappedList (Capped entries) = entries
-
-instance (ToJSON a) => ToJSON (Capped a) where
-  toJSON = toJSON . cappedList
-
-instance (FromJSON a) => FromJSON (Capped a) where
-  parseJSON = fmap capped . parseJSON
-
--- | The warnings in a response: at most 100. @w@ is the type of the warnings
--- that only this endpoint gives. See 'Warning'.
+-- | The warnings in a response. @w@ is the type of the warnings that only this
+-- endpoint gives. See 'Warning'.
 newtype Warnings w = Warnings [OrUnknown (Warning w)]
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
 
--- | Keep the first 100 warnings and drop the rest.
+-- | Convert a list of warnings to a 'Warnings' value.
 toWarnings :: [OrUnknown (Warning w)] -> Warnings w
-toWarnings = Warnings . take 100
+toWarnings = Warnings
 
 commonWarnings :: [CommonWarning] -> Warnings w
 commonWarnings = toWarnings . map (Known . Common)
@@ -286,7 +266,7 @@ warningList :: Warnings w -> [OrUnknown (Warning w)]
 warningList (Warnings found) = found
 
 instance Semigroup (Warnings w) where
-  Warnings earlier <> Warnings later = toWarnings (earlier <> later)
+  Warnings earlier <> Warnings later = Warnings (earlier <> later)
 
 instance Monoid (Warnings w) where
   mempty = Warnings []

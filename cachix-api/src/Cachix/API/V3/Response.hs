@@ -118,11 +118,11 @@ type Responses status w nf e a = Respond status "Success" (Success w a) ': Failu
 type family FailureResponses (w :: Type) (nf :: Type) (e :: Type) :: [Type] where
   FailureResponses w nf Void = BaseResponses w nf '[]
   FailureResponses w nf e =
-    BaseResponses w nf '[Respond 409 "The request conflicts with the current state of the resource" (ErrorBody "failed_precondition" w (Capped (OrUnknown e)))]
+    BaseResponses w nf '[Respond 409 "The request conflicts with the current state of the resource" (ErrorBody "failed_precondition" w (NonEmpty (OrUnknown e)))]
 
 -- | The failure responses that all endpoints have, followed by @rest@.
 type BaseResponses w nf rest =
-  Respond 400 "Invalid request" (ErrorBody "invalid_request" w (Capped (OrUnknown Violation)))
+  Respond 400 "Invalid request" (ErrorBody "invalid_request" w (NonEmpty (OrUnknown Violation)))
     ': WithHeaders
          '[Header "WWW-Authenticate" Challenge]
          (ErrorBody "unauthenticated" w (OrUnknown AuthenticationError))
@@ -249,14 +249,14 @@ deriving stock instance (Show w, Show nf, Show (Preconditions e)) => Show (Failu
 -- is 'Void'), this is also 'Void', so that no one can make that failure.
 type family Preconditions e where
   Preconditions Void = Void
-  Preconditions e = Capped (OrUnknown e)
+  Preconditions e = NonEmpty (OrUnknown e)
 
 -- | Why a request failed. Each constructor is one HTTP status.
 --
 -- The order of the constructors must be the same as the order of
 -- 'FailureResponses'.
 data Failure nf e
-  = InvalidRequest (Capped (OrUnknown Violation))
+  = InvalidRequest (NonEmpty (OrUnknown Violation))
   | Unauthenticated (OrUnknown AuthenticationError)
   | PaymentRequired (OrUnknown PaymentError)
   | PermissionDenied (OrUnknown PermissionError)
@@ -298,9 +298,9 @@ instance (KnownSymbol t, Code code) => ErrorPayload t (OrUnknown code) where
   toErrors = pure . orUnknownError
   fromErrors = fromRawError . NonEmpty.head
 
-instance (KnownSymbol t, Code code) => ErrorPayload t (Capped (OrUnknown code)) where
-  toErrors = fmap orUnknownError . cappedList
-  fromErrors = capped . fmap fromRawError
+instance (KnownSymbol t, Code code) => ErrorPayload t (NonEmpty (OrUnknown code)) where
+  toErrors = fmap orUnknownError
+  fromErrors = fmap fromRawError
 
 -- | A failure with one error that has no details. The @code@ of the error is the same
 -- as the @type@ of the failure.

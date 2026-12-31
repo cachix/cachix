@@ -344,8 +344,8 @@ classifyBuildTraceOutcome tk outcome = case outcome of
       _ -> False
 
 renderTraceKey :: TraceKey -> Text
-renderTraceKey TraceKey {drvPath, outputName} =
-  renderDerivationBasename drvPath <> "^" <> renderOutputName outputName
+renderTraceKey TraceKey {drvBasename, outputName} =
+  renderDerivationBasename drvBasename <> "^" <> renderOutputName outputName
 
 -- | Prune dependency entries referencing rejected source traces (including
 -- 'KeyConflict', matching server @filterAcceptedEdges@) or unusable target

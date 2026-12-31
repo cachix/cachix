@@ -34,7 +34,7 @@ spec = do
 
   describe "signal handler weak thread references" $ do
     it "does not suppress deadlock detection in Cachix.Client.installSignalHandlers" $
-      assertDeadlockDetectedAfter Client.installSignalHandlers
+      assertDeadlockDetectedAfter (Client.installSignalHandlers False)
 
     it "does not suppress deadlock detection in Cachix.Deploy.Agent.installSignalHandlers" $
       assertDeadlockDetectedAfter (Agent.installSignalHandlers (pure ()))

@@ -22,12 +22,10 @@ where
 
 import Cachix.API.V3 qualified as V3
 import Cachix.API.V3.Codes
-  ( Capped,
-    Code (..),
+  ( Code (..),
     OrUnknown (..),
     RawError (..),
     Warning,
-    cappedList,
   )
 import Cachix.API.V3.Response
   ( Failure (..),
@@ -101,8 +99,8 @@ class RenderPreconditions e where
 instance RenderPreconditions Void where
   renderPreconditions = absurd
 
-instance {-# OVERLAPPABLE #-} (Code e, Preconditions e ~ Capped (OrUnknown e)) => RenderPreconditions e where
-  renderPreconditions = T.intercalate "; " . map renderCode . toList . cappedList
+instance {-# OVERLAPPABLE #-} (Code e, Preconditions e ~ NonEmpty (OrUnknown e)) => RenderPreconditions e where
+  renderPreconditions = T.intercalate "; " . map renderCode . toList
 
 -- | Render a v3 'FailureResponse' as a human-readable message including its
 -- @request_id@.
@@ -112,7 +110,7 @@ renderFailure FailureResponse {failureRequestId = RequestId reqId, failureReason
   where
     summary = case failureReason of
       InvalidRequest errs ->
-        T.intercalate "; " (map renderCode (toList (cappedList errs)))
+        T.intercalate "; " (map renderCode (toList errs))
       Unauthenticated err -> renderCode err
       PaymentRequired err -> renderCode err
       PermissionDenied err -> renderCode err

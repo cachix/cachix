@@ -45,6 +45,7 @@ module Cachix.API.V3.BuildTraces
     TraceValue (..),
     TraceSignature (..),
     DependencySource (..),
+    OnConflict (..),
     dependencySourceOptions,
     DependencyTargets (..),
     DependencyEntry (..),
@@ -58,6 +59,8 @@ module Cachix.API.V3.BuildTraces
     BuildTraceBatch,
     makeBuildTraceBatch,
     makeBuildTraceBatchWithDeps,
+    makeBuildTraceBatchWithOptions,
+    buildTraceBatchOnConflict,
     BatchError (..),
     renderBatchError,
     buildTraceBatchEntries,
@@ -146,14 +149,41 @@ type MissingBuildTraces =
 -- * Wire types
 
 -- | The request body, before validation. See 'BuildTraceBatch'.
--- Both @build_traces@ and @dependencies@ are optional and default to empty.
+-- @build_traces@ and @dependencies@ are optional and default to empty.
+-- @on_conflict@ defaults to @\"reject\"@.
 data PublishRequest = PublishRequest
   { buildTraces :: Maybe [Trace],
-    dependencies :: Maybe [DependencyEntry]
+    dependencies :: Maybe [DependencyEntry],
+    onConflict :: Maybe OnConflict
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
   deriving (ToJSON, FromJSON) via Wire PublishRequest
+
+-- | What the server does when a build trace key already has a different output
+-- path or derivation basename.
+data OnConflict
+  = -- | Reject the build trace and keep the stored mapping.
+    Reject
+  | -- | Replace the stored mapping and its outgoing dependency edges.
+    Replace
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (NFData)
+
+onConflictOptions :: Options
+onConflictOptions =
+  jsonOptions
+    { constructorTagModifier = \case
+        "Reject" -> "reject"
+        "Replace" -> "replace"
+        other -> camelTo2 '_' other
+    }
+
+instance ToJSON OnConflict where
+  toJSON = genericToJSON onConflictOptions
+
+instance FromJSON OnConflict where
+  parseJSON = genericParseJSON onConflictOptions
 
 -- | The @data@ object of a publish response, before validation. See
 -- 'BuildTraceResults'.
@@ -298,11 +328,12 @@ signaturesOf TraceValue {signatures} = signatures
 -- A batch has at most one output path for each key, at most
 -- 'maxBuildTracesPerBatch' build traces, at most 'maxSignaturesPerBuildTrace'
 -- signatures for each build trace, no self-loops, and no intra-batch cycles.
--- The constructor is not exported. Use 'makeBuildTraceBatch' or
--- 'makeBuildTraceBatchWithDeps'.
+-- The constructor is not exported. Use 'makeBuildTraceBatch',
+-- 'makeBuildTraceBatchWithDeps', or 'makeBuildTraceBatchWithOptions'.
 data BuildTraceBatch = BuildTraceBatch
   { batchTraces :: Map TraceKey TraceValue,
-    batchDependencies :: Map DependencySource (Set TraceKey)
+    batchDependencies :: Map DependencySource (Set TraceKey),
+    batchOnConflict :: OnConflict
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
@@ -346,12 +377,13 @@ data NodeHashKey
 
 -- | Merge the build traces that have the same key and output path, validate
 -- dependencies, and find all errors. If there are errors, do not use the batch.
-mergeBuildTracesWithDeps :: [Trace] -> [DependencyEntry] -> ([BatchError], BuildTraceBatch)
-mergeBuildTracesWithDeps traces deps =
+mergeBuildTracesWithDeps :: OnConflict -> [Trace] -> [DependencyEntry] -> ([BatchError], BuildTraceBatch)
+mergeBuildTracesWithDeps onConflict traces deps =
   ( conflicts <> sizeErrors <> signatureErrors <> selfLoopErrors <> depSizeErrors <> cycleErrors,
     BuildTraceBatch
       { batchTraces = Map.fromList [(k, v) | (_, k, v) <- Map.elems entries],
-        batchDependencies = depMap
+        batchDependencies = depMap,
+        batchOnConflict = onConflict
       }
   )
   where
@@ -379,7 +411,7 @@ mergeBuildTracesWithDeps traces deps =
             Just (first', existingKey, old@TraceValue {outBasename})
               | existingKey /= key ->
                   (found <> [ConflictingDerivationPath key first' position], merged)
-              | outBasename /= newOutPath ->
+              | outBasename /= newOutBasename ->
                   (found <> [ConflictingOutputs key first' position], merged)
               | otherwise ->
                   ( found,
@@ -390,10 +422,10 @@ mergeBuildTracesWithDeps traces deps =
                   )
             Nothing ->
               ( found,
-                Map.insert hk (position, key, TraceValue {outBasename = newOutPath, signatures = distinct (signaturesOf new)}) merged
+                Map.insert hk (position, key, TraceValue {outBasename = newOutBasename, signatures = distinct (signaturesOf new)}) merged
               )
       where
-        TraceValue {outBasename = newOutPath} = new
+        TraceValue {outBasename = newOutBasename} = new
     distinct = Set.toAscList . Set.fromList
     sizeErrors = [TooManyTraces (count entries) | count entries > maxBuildTracesPerBatch]
     signatureErrors =
@@ -465,9 +497,17 @@ makeBuildTraceBatch traces = makeBuildTraceBatchWithDeps traces []
 
 -- | Make a batch with build traces and dependency edges.
 makeBuildTraceBatchWithDeps :: [Trace] -> [DependencyEntry] -> Either (NonEmpty BatchError) BuildTraceBatch
-makeBuildTraceBatchWithDeps traces deps = case mergeBuildTracesWithDeps traces deps of
+makeBuildTraceBatchWithDeps = makeBuildTraceBatchWithOptions Reject
+
+-- | Make a batch with build traces, dependency edges, and a conflict policy.
+makeBuildTraceBatchWithOptions :: OnConflict -> [Trace] -> [DependencyEntry] -> Either (NonEmpty BatchError) BuildTraceBatch
+makeBuildTraceBatchWithOptions onConflict traces deps = case mergeBuildTracesWithDeps onConflict traces deps of
   (problem : problems, _) -> Left (problem :| problems)
   ([], batch) -> Right batch
+
+-- | The conflict policy of the batch.
+buildTraceBatchOnConflict :: BuildTraceBatch -> OnConflict
+buildTraceBatchOnConflict BuildTraceBatch {batchOnConflict} = batchOnConflict
 
 renderBatchError :: BatchError -> Text
 renderBatchError = \case
@@ -500,7 +540,7 @@ buildTraceBatchDependencies BuildTraceBatch {batchDependencies} =
     nonEmptyList xs = Just xs
 
 instance ToJSON BuildTraceBatch where
-  toJSON batch =
+  toJSON batch@BuildTraceBatch {batchOnConflict} =
     let entries = buildTraceBatchEntries batch
         deps = buildTraceBatchDependencies batch
      in toJSON
@@ -510,7 +550,10 @@ instance ToJSON BuildTraceBatch where
                 _ -> Just entries,
               dependencies = case deps of
                 [] -> Nothing
-                xs -> Just xs
+                xs -> Just xs,
+              onConflict = case batchOnConflict of
+                Reject -> Nothing
+                Replace -> Just Replace
             }
 
 -- * Missing request

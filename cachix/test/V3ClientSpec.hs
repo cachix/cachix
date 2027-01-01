@@ -259,23 +259,25 @@ spec = describe "Cachix.Client.V3Alpha" $ do
       orDisposition keyConflict `shouldBe` DispositionKeyConflict
       outcomeDispositionIsStored (orDisposition keyConflict) `shouldBe` False
       outcomeDispositionIsUsableDependencyTarget (orDisposition keyConflict) `shouldBe` True
-      orErrors keyConflict `shouldBe` []
+      orErrors keyConflict `shouldSatisfy` (not . null)
+      orWarnings keyConflict `shouldBe` []
 
       let drvConflict = classifyBuildTraceOutcomeReport tk (OutcomeRejected (Known (DerivationConflict drv) :| []))
       orDisposition drvConflict `shouldBe` DispositionDerivationConflict
       outcomeDispositionIsStored (orDisposition drvConflict) `shouldBe` False
       outcomeDispositionIsUsableDependencyTarget (orDisposition drvConflict) `shouldBe` False
-      orErrors drvConflict `shouldBe` []
+      orErrors drvConflict `shouldSatisfy` (not . null)
+      orWarnings drvConflict `shouldBe` []
 
     it "gives conflicts precedence over invalid signatures and warns on unknown outcomes" $ do
       let mixed = classifyBuildTraceOutcomeReport tk (OutcomeRejected (Known (KeyConflict existingOut) :| [Known InvalidSignature]))
       orDisposition mixed `shouldBe` DispositionKeyConflict
-      orErrors mixed `shouldBe` []
+      orErrors mixed `shouldSatisfy` (not . null)
       orWarnings mixed `shouldBe` []
 
       let drvMixed = classifyBuildTraceOutcomeReport tk (OutcomeRejected (Known InvalidSignature :| [Known (DerivationConflict drv)]))
       orDisposition drvMixed `shouldBe` DispositionDerivationConflict
-      orErrors drvMixed `shouldBe` []
+      orErrors drvMixed `shouldSatisfy` (not . null)
 
       let badSig = classifyBuildTraceOutcomeReport tk (OutcomeRejected (Known InvalidSignature :| []))
       orDisposition badSig `shouldBe` DispositionInvalidSignature

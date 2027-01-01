@@ -318,9 +318,9 @@ data TraceKey = TraceKey {drvBasename :: DerivationBasename, outputName :: Outpu
 
 -- | The store path of the output, with optional signatures.
 --
--- @out_basename@ is required. @signatures@ is optional and defaults to an empty
--- list (managed caches sign entries automatically). Read the signatures with
--- 'signaturesOf'.
+-- @out_basename@ is required. @signatures@ defaults to an empty list when it is
+-- absent from a request (managed caches sign entries automatically), but it is
+-- always present in encoded values. Read the signatures with 'signaturesOf'.
 data TraceValue = TraceValue {outBasename :: Basename, signatures :: [TraceSignature]}
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)

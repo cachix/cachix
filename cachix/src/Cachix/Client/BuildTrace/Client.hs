@@ -461,9 +461,15 @@ classifyBuildTraceOutcomeReport tk outcome = case outcome of
   OutcomeStored -> mkOutcomeReport DispositionStored [] []
   OutcomeRejected errs
     | any isDerivationConflict errs ->
-        mkOutcomeReport DispositionDerivationConflict [] []
+        mkOutcomeReport
+          DispositionDerivationConflict
+          [renderTraceKey tk <> " rejected: " <> renderOutcomeErrors errs]
+          []
     | any isKeyConflict errs ->
-        mkOutcomeReport DispositionKeyConflict [] []
+        mkOutcomeReport
+          DispositionKeyConflict
+          [renderTraceKey tk <> " rejected: " <> renderOutcomeErrors errs]
+          []
     | any isInvalidSig errs ->
         mkOutcomeReport
           DispositionInvalidSignature
@@ -672,7 +678,7 @@ usableAuthToken mToken =
 -- | Publish missing build traces and dependency edges for a 'ResolvedChain'
 -- using typed context and configuration.
 --
--- Respects server capabilities: if @publish-build-traces@ is absent, it does
+-- Respects server capabilities: if @publish-build-traces-alpha@ is absent, it does
 -- nothing. Otherwise, it queries @\/build-traces\/missing@ first and sends
 -- @dependencies@ after publishing missing traces.
 publishResolvedChainTyped :: PublishContext -> ResolvedChain -> IO PublishOutcomeReport

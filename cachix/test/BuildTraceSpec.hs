@@ -1293,8 +1293,14 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           tk = TraceKey drv (mustOut "out")
           existingOut = mustBase "111111111111111111111111111111ab-existing"
       classifyBuildTraceOutcome tk OutcomeStored `shouldBe` ([], [])
-      classifyBuildTraceOutcome tk (OutcomeRejected (Known (KeyConflict existingOut) :| [])) `shouldBe` ([], [])
-      classifyBuildTraceOutcome tk (OutcomeRejected (Known (DerivationConflict drv) :| [])) `shouldBe` ([], [])
+      let (keyConflictErrs, keyConflictWarns) =
+            classifyBuildTraceOutcome tk (OutcomeRejected (Known (KeyConflict existingOut) :| []))
+      keyConflictErrs `shouldSatisfy` (not . null)
+      keyConflictWarns `shouldBe` []
+      let (drvConflictErrs, drvConflictWarns) =
+            classifyBuildTraceOutcome tk (OutcomeRejected (Known (DerivationConflict drv) :| []))
+      drvConflictErrs `shouldSatisfy` (not . null)
+      drvConflictWarns `shouldBe` []
       let (sigErrs, sigWarns) = classifyBuildTraceOutcome tk (OutcomeRejected (Known InvalidSignature :| []))
       sigErrs `shouldSatisfy` (not . null)
       sigWarns `shouldBe` []

@@ -7,7 +7,7 @@
 -- The JSON is an object. Each key is the name of a capability, and each value is an
 -- object with its parameters. The object is empty if there are no parameters:
 --
--- > { "publish-build-traces": {} }
+-- > { "publish-build-traces-alpha": {} }
 module Cachix.Types.Capabilities
   ( -- * Names
     CapabilityName (..),
@@ -54,7 +54,7 @@ import Data.Time.Clock (UTCTime)
 import Protolude hiding (toList)
 import qualified Prelude
 
--- | The name of a feature, such as @publish-build-traces@.
+-- | The name of a feature, such as @publish-build-traces-alpha@.
 newtype CapabilityName = CapabilityName {renderCapabilityName :: Text}
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData, FromJSON, ToJSON, FromJSONKey, ToJSONKey)

@@ -90,6 +90,7 @@ library
     Cachix.API.V3.Response
     Cachix.API.WebSocket.Client
     Cachix.API.WebSocketSubprotocol
+    Cachix.Nix.API
     Cachix.Nix.BuildTrace
     Cachix.Nix.Nix32
     Cachix.Nix.Signature

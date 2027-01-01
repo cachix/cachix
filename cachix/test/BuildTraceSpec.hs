@@ -4,7 +4,8 @@
 
 module BuildTraceSpec (spec) where
 
-import Cachix.API.V3.BuildTraces
+import Cachix.API.V3.Codes (OrUnknown (..), RawError (..))
+import Cachix.API.V3Alpha.BuildTraces
   ( BuildTraceOutcome (..),
     DependencyEntry (..),
     DependencySource (..),
@@ -16,8 +17,7 @@ import Cachix.API.V3.BuildTraces
     dependencyTargetKeys,
     maxSignaturesPerBuildTrace,
   )
-import Cachix.API.V3.BuildTraces.Codes (BuildTraceError (..))
-import Cachix.API.V3.Codes (OrUnknown (..), RawError (..))
+import Cachix.API.V3Alpha.BuildTraces.Codes (BuildTraceError (..))
 import Cachix.Client.BuildTrace
   ( CaRelevance (..),
     CaSupport (..),

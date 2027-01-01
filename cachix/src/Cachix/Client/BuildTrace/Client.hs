@@ -52,8 +52,11 @@ module Cachix.Client.BuildTrace.Client
   )
 where
 
-import Cachix.API.V3 qualified as V3
-import Cachix.API.V3.BuildTraces
+import Cachix.API.V3.CacheName (CacheName (..), renderCacheName)
+import Cachix.API.V3.Codes (OrUnknown (..), Warning, warningList)
+import Cachix.API.V3.Response (Failure (..), FailureResponse (..), Success (..), unchecked)
+import Cachix.API.V3Alpha qualified as V3Alpha
+import Cachix.API.V3Alpha.BuildTraces
   ( BuildTraceBatch,
     BuildTraceOutcome (..),
     DependencyEntry (..),
@@ -75,15 +78,13 @@ import Cachix.API.V3.BuildTraces
     renderBatchError,
     renderResultsMismatch,
   )
-import Cachix.API.V3.BuildTraces.Codes (BuildTraceError (..), PublishWarning)
-import Cachix.API.V3.CacheName (CacheName (..), renderCacheName)
-import Cachix.API.V3.Codes (OrUnknown (..), Warning, warningList)
-import Cachix.API.V3.Response (Failure (..), FailureResponse (..), Success (..), unchecked)
+import Cachix.API.V3Alpha.BuildTraces.Codes (BuildTraceError (..), PublishWarning)
 import Cachix.Client.BuildTrace.Graph (ResolvedChain (..))
 import Cachix.Client.BuildTrace.Graph qualified as Graph
 import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Secrets (SigningKey (..))
-import Cachix.Client.V3 (renderCode, renderFailure, runV3, v3Client)
+import Cachix.Client.V3 (renderCode, renderFailure, runV3)
+import Cachix.Client.V3Alpha (v3AlphaClient)
 import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceKey (..), BuildTraceValue (..), buildTraceFingerprint)
 import Cachix.Nix.Signature (KeyName, Signature (..), makeSignatureBytes, parseKeyName)
 import Cachix.Nix.StorePath (renderDerivationBasename, renderOutputName)
@@ -317,7 +318,7 @@ queryMissingBuildTraces clientEnv token cacheName keysList = do
               (mkPublishOutcomeReport [] [] ["Invalid missing-traces request batch: " <> show errs])
               (addQueryKeys chunk progress)
         Right batch -> do
-          res <- liftIO (runV3 clientEnv (V3.missingBuildTraces v3Client token cn (unchecked batch)))
+          res <- liftIO (runV3 clientEnv (V3Alpha.missingBuildTraces v3AlphaClient token cn (unchecked batch)))
           case res of
             Right (Right (Success (MissingTracesResponse absent) _ warnings)) ->
               pure $
@@ -386,7 +387,7 @@ publishBuildTraceBatchDetailed ::
   IO BatchOutcome
 publishBuildTraceBatchDetailed clientEnv token cacheName batch = do
   let cn = CacheName cacheName
-  res <- runV3 clientEnv (V3.publishBuildTraces v3Client token cn (unchecked batch))
+  res <- runV3 clientEnv (V3Alpha.publishBuildTraces v3AlphaClient token cn (unchecked batch))
   pure $ case res of
     Left err ->
       errorBatchOutcome (mkPublishOutcomeReport [show err] [] [])
@@ -580,7 +581,7 @@ splitDependencies maxEdges deps =
         )
         deps
 
-mkDependencyEntry :: V3.DependencySource -> [TraceKey] -> DependencyEntry
+mkDependencyEntry :: DependencySource -> [TraceKey] -> DependencyEntry
 mkDependencyEntry from targets =
   DependencyEntry
     { from,

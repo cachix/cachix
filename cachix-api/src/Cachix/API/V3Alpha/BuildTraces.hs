@@ -32,7 +32,7 @@
 -- structure as this JSON. The types 'BuildTraceBatch' and 'BuildTraceResults'
 -- hold the same data after validation. Use the validated types in clients and
 -- handlers.
-module Cachix.API.V3.BuildTraces
+module Cachix.API.V3Alpha.BuildTraces
   ( -- * Routes
     PublishBuildTraces,
     MissingBuildTraces,
@@ -96,11 +96,10 @@ module Cachix.API.V3.BuildTraces
     isStored,
 
     -- * Codes
-    module Cachix.API.V3.BuildTraces.Codes,
+    module Cachix.API.V3Alpha.BuildTraces.Codes,
   )
 where
 
-import Cachix.API.V3.BuildTraces.Codes
 import Cachix.API.V3.CacheName (CacheName)
 import Cachix.API.V3.Json (Open (..), Wire (..), jsonOptions)
 import Cachix.API.V3.Response
@@ -108,6 +107,7 @@ import Cachix.API.V3.Response
     OrUnknown,
     Unchecked,
   )
+import Cachix.API.V3Alpha.BuildTraces.Codes
 import Cachix.Nix.Signature (KeyName, SignatureBytes)
 import Cachix.Nix.StorePath
   ( Basename,

@@ -8,9 +8,9 @@
 
 module Cachix.API.V3.ResponseSpec where
 
-import Cachix.API.V3.BuildTraces (BuildTraceError (..), PublishNotFound (..), PublishPrecondition (..), PublishWarning (..))
 import Cachix.API.V3.CacheName (CacheName (..))
 import Cachix.API.V3.Response
+import Cachix.API.V3Alpha.BuildTraces (BuildTraceError (..), PublishNotFound (..), PublishPrecondition (..), PublishWarning (..))
 import qualified Cachix.Nix.Signature as Signature
 import qualified Cachix.Nix.StorePath as StorePath
 import qualified Cachix.Types.Permission as Types

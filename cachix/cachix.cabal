@@ -108,6 +108,7 @@ library
     Cachix.Client.Terminal
     Cachix.Client.URI
     Cachix.Client.V3
+    Cachix.Client.V3Alpha
     Cachix.Client.Version
     Cachix.Client.WatchStore
     Cachix.Daemon

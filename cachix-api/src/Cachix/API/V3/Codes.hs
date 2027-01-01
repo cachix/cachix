@@ -28,7 +28,7 @@
 -- This module has the 'Code' class, which converts Haskell types to and from
 -- this format, and the errors and warnings that all endpoints share. An
 -- endpoint defines its own codes in its own module, such as
--- "Cachix.API.V3.BuildTraces.Codes".
+-- "Cachix.API.V3Alpha.BuildTraces.Codes".
 module Cachix.API.V3.Codes
   ( -- * Codes
     Code (..),

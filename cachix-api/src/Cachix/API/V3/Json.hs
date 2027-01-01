@@ -3,7 +3,7 @@
 
 -- | How the v3 HTTP API converts Haskell types to JSON.
 --
--- Names become snake case: the record field @outPath@ becomes the JSON field @out_path@.
+-- Names become snake case: the record field @outBasename@ becomes the JSON field @out_basename@.
 -- The encoders, the decoders and the Elm code generator must all use the options
 -- in this module, so that they agree on the names.
 module Cachix.API.V3.Json

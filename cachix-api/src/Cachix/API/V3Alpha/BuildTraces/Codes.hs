@@ -3,7 +3,7 @@
 
 -- | The errors and warnings that only the build trace endpoints give. See
 -- "Cachix.API.V3.Codes" for the format and for the shared codes.
-module Cachix.API.V3.BuildTraces.Codes
+module Cachix.API.V3Alpha.BuildTraces.Codes
   ( PublishWarning (..),
     PublishNotFound (..),
     PublishPrecondition (..),

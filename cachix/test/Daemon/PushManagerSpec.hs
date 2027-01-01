@@ -1,6 +1,6 @@
 module Daemon.PushManagerSpec where
 
-import Cachix.API.V3.BuildTraces qualified as V3.BuildTraces
+import Cachix.API.V3Alpha.BuildTraces qualified as V3Alpha.BuildTraces
 import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env qualified as Env
@@ -86,7 +86,7 @@ spec = do
       let drv = fromMaybe (panic "bad drv") (parseDerivationBasename "00000000000000000000000000000001-ca.drv")
           outName = fromMaybe (panic "bad out") (parseOutputName "out")
           outBase = fromMaybe (panic "bad base") (parseBasename "11111111111111111111111111111111-ca")
-          tk = V3.BuildTraces.TraceKey drv outName
+          tk = V3Alpha.BuildTraces.TraceKey drv outName
           chain =
             BuildTrace.emptyResolvedChain
               { BuildTrace.rcTraces = Map.singleton tk (BuildTrace (BuildTraceKey drv outName) (BuildTraceValue outBase []))

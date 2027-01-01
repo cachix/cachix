@@ -9,8 +9,6 @@ module Cachix.Nix.BuildTrace
   ( BuildTrace (..),
     BuildTraceKey (..),
     BuildTraceValue (..),
-    buildTraceKeyDerivationBasename,
-    buildTraceValueOutputBasename,
     BuildTraceFile (..),
     buildTraceFingerprint,
   )
@@ -20,9 +18,11 @@ import Cachix.Nix.Signature (Signature)
 import Cachix.Nix.StorePath
 import Data.Aeson
   ( FromJSON (..),
+    Options (..),
     ToJSON (..),
-    withObject,
-    (.:),
+    defaultOptions,
+    genericParseJSON,
+    genericToJSON,
   )
 import qualified Data.Aeson.Encoding as Encoding
 import qualified Data.ByteString.Lazy as BSL
@@ -34,40 +34,23 @@ import Servant.API (FromHttpApiData (..), ToHttpApiData (..))
 
 -- | The output of a derivation that a build trace is about.
 data BuildTraceKey = BuildTraceKey
-  { -- | Legacy field name for compatibility with the JSON schema of Nix. This is a
-    -- derivation basename, not a full store path. Prefer
-    -- 'buildTraceKeyDerivationBasename' in new code.
-    drvPath :: DerivationBasename,
+  { -- | The derivation basename, without the store directory.
+    drvBasename :: DerivationBasename,
     outputName :: OutputName
   }
   deriving stock (Eq, Ord, Show, Generic)
-  deriving anyclass (NFData, FromJSON, ToJSON, Swagger.ToSchema, OpenApi.ToSchema)
-
--- | The derivation basename of a build trace key, without the store directory.
-buildTraceKeyDerivationBasename :: BuildTraceKey -> DerivationBasename
-buildTraceKeyDerivationBasename = drvPath
+  deriving anyclass (NFData)
 
 -- | The store path of the output, with signatures. This is the content of a
--- @build-trace-v2\/\<drv\>\/\<output\>.doi@ file.
+-- @build-trace-v2\/<drv>\/<output>.doi@ file.
 data BuildTraceValue = BuildTraceValue
-  { -- | Legacy field name for compatibility with the JSON schema of Nix. This is
-    -- the output basename, not a full store path. Prefer
-    -- 'buildTraceValueOutputBasename' in new code.
-    outPath :: Basename,
+  { -- | The output basename, without the store directory.
+    outBasename :: Basename,
     -- | Signatures of the 'buildTraceFingerprint'.
     signatures :: [Signature]
   }
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (NFData, ToJSON, Swagger.ToSchema, OpenApi.ToSchema)
-
--- | The output basename of a build trace value, without the store directory.
-buildTraceValueOutputBasename :: BuildTraceValue -> Basename
-buildTraceValueOutputBasename = outPath
-
--- | Both fields are required, as in the @build-trace-entry-v3@ JSON schema of Nix.
-instance FromJSON BuildTraceValue where
-  parseJSON = withObject "BuildTraceValue" $ \obj ->
-    BuildTraceValue <$> obj .: "outPath" <*> obj .: "signatures"
+  deriving anyclass (NFData)
 
 -- | A build trace: the output of a derivation, and the store path of that output.
 data BuildTrace = BuildTrace
@@ -75,7 +58,67 @@ data BuildTrace = BuildTrace
     value :: BuildTraceValue
   }
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (NFData, FromJSON, ToJSON, Swagger.ToSchema, OpenApi.ToSchema)
+  deriving anyclass (NFData)
+
+buildTraceFieldLabel :: [Char] -> [Char]
+buildTraceFieldLabel field = case field of
+  "drvBasename" -> "drvPath"
+  "outBasename" -> "outPath"
+  _ -> field
+
+buildTraceJsonOptions :: Options
+buildTraceJsonOptions =
+  defaultOptions
+    { fieldLabelModifier = buildTraceFieldLabel
+    }
+
+buildTraceSwaggerSchemaOptions :: Swagger.SchemaOptions
+buildTraceSwaggerSchemaOptions =
+  Swagger.defaultSchemaOptions
+    { Swagger.fieldLabelModifier = buildTraceFieldLabel
+    }
+
+buildTraceOpenApiSchemaOptions :: OpenApi.SchemaOptions
+buildTraceOpenApiSchemaOptions =
+  OpenApi.defaultSchemaOptions
+    { OpenApi.fieldLabelModifier = buildTraceFieldLabel
+    }
+
+instance FromJSON BuildTraceKey where
+  parseJSON = genericParseJSON buildTraceJsonOptions
+
+instance ToJSON BuildTraceKey where
+  toJSON = genericToJSON buildTraceJsonOptions
+
+instance Swagger.ToSchema BuildTraceKey where
+  declareNamedSchema = Swagger.genericDeclareNamedSchema buildTraceSwaggerSchemaOptions
+
+instance OpenApi.ToSchema BuildTraceKey where
+  declareNamedSchema = OpenApi.genericDeclareNamedSchema buildTraceOpenApiSchemaOptions
+
+instance FromJSON BuildTraceValue where
+  parseJSON = genericParseJSON buildTraceJsonOptions
+
+instance ToJSON BuildTraceValue where
+  toJSON = genericToJSON buildTraceJsonOptions
+
+instance Swagger.ToSchema BuildTraceValue where
+  declareNamedSchema = Swagger.genericDeclareNamedSchema buildTraceSwaggerSchemaOptions
+
+instance OpenApi.ToSchema BuildTraceValue where
+  declareNamedSchema = OpenApi.genericDeclareNamedSchema buildTraceOpenApiSchemaOptions
+
+instance FromJSON BuildTrace where
+  parseJSON = genericParseJSON buildTraceJsonOptions
+
+instance ToJSON BuildTrace where
+  toJSON = genericToJSON buildTraceJsonOptions
+
+instance Swagger.ToSchema BuildTrace where
+  declareNamedSchema = Swagger.genericDeclareNamedSchema buildTraceSwaggerSchemaOptions
+
+instance OpenApi.ToSchema BuildTrace where
+  declareNamedSchema = OpenApi.genericDeclareNamedSchema buildTraceOpenApiSchemaOptions
 
 -- | The @<output>.doi@ file name in a @build-trace-v2/<drv>/<output>.doi@ URL.
 newtype BuildTraceFile = BuildTraceFile {buildTraceFileOutput :: OutputName}

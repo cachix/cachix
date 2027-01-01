@@ -7,11 +7,9 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Typed client and error rendering helpers for the v3 HTTP API.
+-- | Error rendering and retry helpers for the generic v3 HTTP API format.
 module Cachix.Client.V3
-  ( PublicAPIV3,
-    v3Client,
-    runV3,
+  ( runV3,
     v3FailureToRetryAction,
     renderCode,
     renderWarning,
@@ -20,7 +18,6 @@ module Cachix.Client.V3
   )
 where
 
-import Cachix.API.V3 qualified as V3
 import Cachix.API.V3.Codes
   ( Code (..),
     OrUnknown (..),
@@ -45,17 +42,7 @@ import Data.Text qualified as T
 import Data.Type.Equality (type (~))
 import Data.UUID qualified as UUID
 import Protolude
-import Servant.API ((:>))
-import Servant.API.Generic (ToServantApi, fromServant)
-import Servant.Auth.Client ()
-import Servant.Client.Streaming (AsClientT, ClientEnv, ClientError, ClientM, client, withClientM)
-
--- | The mounted v3-alpha HTTP API.
-type PublicAPIV3 = "api" :> "v3-alpha" :> ToServantApi V3.API
-
--- | Servant client record for all v3 HTTP API endpoints.
-v3Client :: V3.API (AsClientT ClientM)
-v3Client = fromServant $ client (Proxy @PublicAPIV3)
+import Servant.Client.Streaming (ClientEnv, ClientError, ClientM, withClientM)
 
 -- | Execute a v3 API request with the standard HTTP retry policy.
 --

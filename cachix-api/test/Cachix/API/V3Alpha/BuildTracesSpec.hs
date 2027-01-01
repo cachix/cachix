@@ -1,10 +1,10 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE TypeApplications #-}
 
-module Cachix.API.V3.BuildTracesSpec where
+module Cachix.API.V3Alpha.BuildTracesSpec where
 
-import Cachix.API.V3.BuildTraces
 import Cachix.API.V3.Response
+import Cachix.API.V3Alpha.BuildTraces
 import qualified Cachix.Nix.Signature as Signature
 import qualified Cachix.Nix.StorePath as StorePath
 import Data.Aeson (Value (..), eitherDecode, encode)

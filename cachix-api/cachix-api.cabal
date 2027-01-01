@@ -82,12 +82,13 @@ library
     Cachix.API.Pins
     Cachix.API.Signing
     Cachix.API.V3
-    Cachix.API.V3.BuildTraces
-    Cachix.API.V3.BuildTraces.Codes
     Cachix.API.V3.CacheName
     Cachix.API.V3.Codes
     Cachix.API.V3.Json
     Cachix.API.V3.Response
+    Cachix.API.V3Alpha
+    Cachix.API.V3Alpha.BuildTraces
+    Cachix.API.V3Alpha.BuildTraces.Codes
     Cachix.API.WebSocket.Client
     Cachix.API.WebSocketSubprotocol
     Cachix.Nix.API
@@ -162,8 +163,8 @@ test-suite cachix-api-test
   main-is:            Main.hs
   other-modules:
     Cachix.API.DeprecationSpec
-    Cachix.API.V3.BuildTracesSpec
     Cachix.API.V3.ResponseSpec
+    Cachix.API.V3Alpha.BuildTracesSpec
     Cachix.API.WebSocket.ClientSpec
     Cachix.Nix.BuildTraceSpec
     Cachix.Nix.Nix32Spec

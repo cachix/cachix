@@ -45,7 +45,7 @@ data API route = API
           :> "cache"
           :> Capture "name" CacheName
           :> "build-trace-v2"
-          :> Capture "drvPath" DerivationBasename
+          :> Capture "drvBasename" DerivationBasename
           :> Capture "outputFile" BuildTraceFile
           :> Head,
     -- | Get the build trace of one derivation output. Nix 2.35 and later request the
@@ -56,7 +56,7 @@ data API route = API
           :> "cache"
           :> Capture "name" CacheName
           :> "build-trace-v2"
-          :> Capture "drvPath" DerivationBasename
+          :> Capture "drvBasename" DerivationBasename
           :> Capture "outputFile" BuildTraceFile
           :> Header "If-None-Match" IfNoneMatch
           :> Get '[JSON] (Headers '[Header "ETag" ETag, Header "Cache-Control" CacheControl] BuildTraceValue)

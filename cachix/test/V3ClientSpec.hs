@@ -2,21 +2,6 @@
 
 module V3ClientSpec (spec) where
 
-import Cachix.API.V3 qualified as V3
-import Cachix.API.V3.BuildTraces
-  ( BuildTraceOutcome (..),
-    DependencyEntry (..),
-    DependencySource (..),
-    DependencyTargets (..),
-    MissingTracesResponse (..),
-    Trace (..),
-    TraceKey (..),
-    TraceSignature (..),
-    TraceValue (..),
-    buildTraceBatchDependencies,
-    makeMissingTracesBatch,
-  )
-import Cachix.API.V3.BuildTraces.Codes (BuildTraceError (..))
 import Cachix.API.V3.CacheName (CacheName (..))
 import Cachix.API.V3.Codes
   ( AuthenticationError (..),
@@ -46,6 +31,21 @@ import Cachix.API.V3.Response
     Success (..),
     unchecked,
   )
+import Cachix.API.V3Alpha qualified as V3Alpha
+import Cachix.API.V3Alpha.BuildTraces
+  ( BuildTraceOutcome (..),
+    DependencyEntry (..),
+    DependencySource (..),
+    DependencyTargets (..),
+    MissingTracesResponse (..),
+    Trace (..),
+    TraceKey (..),
+    TraceSignature (..),
+    TraceValue (..),
+    buildTraceBatchDependencies,
+    makeMissingTracesBatch,
+  )
+import Cachix.API.V3Alpha.BuildTraces.Codes (BuildTraceError (..))
 import Cachix.Client.BuildTrace.Client
   ( OutcomeDisposition (..),
     OutcomeReport (..),
@@ -66,7 +66,8 @@ import Cachix.Client.BuildTrace.Client
     selectTraceSignatures,
   )
 import Cachix.Client.Secrets (SigningKey (..))
-import Cachix.Client.V3 (renderCode, renderFailure, renderWarning, runV3, v3Client, v3FailureToRetryAction)
+import Cachix.Client.V3 (renderCode, renderFailure, renderWarning, runV3, v3FailureToRetryAction)
+import Cachix.Client.V3Alpha (v3AlphaClient)
 import Cachix.Nix.Signature (KeyName, Signature (..), makeSignatureBytes, parseKeyName, renderKeyName)
 import Cachix.Nix.StorePath
   ( Basename,
@@ -95,7 +96,7 @@ import StalledServer (withServer)
 import Test.Hspec
 
 spec :: Spec
-spec = describe "Cachix.Client.V3" $ do
+spec = describe "Cachix.Client.V3Alpha" $ do
   let reqId = RequestId UUID.nil
 
   describe "renderCode" $ do
@@ -177,7 +178,7 @@ spec = describe "Cachix.Client.V3" $ do
       withServer respond $ \port _ -> do
         mgr <- newManager defaultManagerSettings
         let env = mkClientEnv mgr (BaseUrl Http "127.0.0.1" (fromIntegral port) "")
-        res <- runV3 env (V3.missingBuildTraces v3Client (Token "tok") (CacheName "mycache") (unchecked batch))
+        res <- runV3 env (V3Alpha.missingBuildTraces v3AlphaClient (Token "tok") (CacheName "mycache") (unchecked batch))
         readIORef attemptsRef `shouldReturn` 2
         case res of
           Right (Right (Success (MissingTracesResponse missing) _ _)) -> missing `shouldBe` []
@@ -196,7 +197,7 @@ spec = describe "Cachix.Client.V3" $ do
       withServer respond $ \port _ -> do
         mgr <- newManager defaultManagerSettings
         let env = mkClientEnv mgr (BaseUrl Http "127.0.0.1" (fromIntegral port) "")
-        res <- runV3 env (V3.missingBuildTraces v3Client (Token "tok") (CacheName "mycache") (unchecked batch))
+        res <- runV3 env (V3Alpha.missingBuildTraces v3AlphaClient (Token "tok") (CacheName "mycache") (unchecked batch))
         readIORef attemptsRef `shouldReturn` 1
         case res of
           Right (Left FailureResponse {failureReason = Unauthenticated _}) -> pass

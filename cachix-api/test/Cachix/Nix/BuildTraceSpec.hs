@@ -71,10 +71,9 @@ spec = do
 
     it "has the derivation output of the build trace in the key" $ do
       trace <- decodeFile @BuildTrace "simple.json"
-      StorePath.renderDerivationBasename (drvPath (key trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
-      StorePath.renderDerivationBasename (buildTraceKeyDerivationBasename (key trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
+      StorePath.renderDerivationBasename (drvBasename (key trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
       StorePath.renderOutputName (outputName (key trace)) `shouldBe` "foo"
-      StorePath.renderBasename (buildTraceValueOutputBasename (value trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo"
+      StorePath.renderBasename (outBasename (value trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo"
 
   describe "BuildTraceValue" $ do
     for_ ["unkeyed-simple.json", "unkeyed-with-signature.json"] $ \name ->
@@ -99,7 +98,7 @@ spec = do
         let signature = Signature.Signature <$> Signature.parseKeyName "cache-1" <*> Signature.makeSignatureBytes (BS.replicate size 1)
         signature `shouldSatisfy` isJust
         for_ signature $ \found -> do
-          let traceValue = BuildTraceValue {outPath = outPathOf "foo", signatures = [found]}
+          let traceValue = BuildTraceValue {outBasename = outPathOf "foo", signatures = [found]}
           eitherDecode (encode traceValue) `shouldBe` Right traceValue
 
     it "rejects a malformed signature" $
@@ -148,7 +147,7 @@ spec = do
     it "does not verify with a changed output path" $ do
       trace <- decodeFile @BuildTrace "simple.json"
       signature <- decodeFile @Signature.Signature "simple-sig.json"
-      let changed = trace {value = (value trace) {outPath = outPathOf "bar"}}
+      let changed = trace {value = (value trace) {outBasename = outPathOf "bar"}}
       verifies (buildTraceFingerprint changed) signature `shouldBe` False
 
   -- From doc/manual/source/protocols/binary-cache in Nix: a binary cache has the

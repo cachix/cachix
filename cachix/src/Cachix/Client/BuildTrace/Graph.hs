@@ -54,7 +54,7 @@ module Cachix.Client.BuildTrace.Graph
   )
 where
 
-import Cachix.API.V3.BuildTraces (DependencySource (..), TraceKey (..))
+import Cachix.API.V3Alpha.BuildTraces (DependencySource (..), TraceKey (..))
 import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceKey (..), BuildTraceValue (..))
 import Cachix.Nix.StorePath
   ( Basename,
@@ -422,7 +422,7 @@ pruneChainToOutputs validOutputs chain =
   let keptRootKeys =
         Set.filter
           ( \tk -> case Map.lookup tk (rcTraces chain) of
-              Just bt -> Set.member (outPath (value bt)) validOutputs
+              Just bt -> Set.member (outBasename (value bt)) validOutputs
               Nothing -> False
           )
           (rcRootKeys chain)
@@ -881,10 +881,10 @@ resolveGraphWithRootsM env roots = do
           lookupLocalTrace btk >>= \case
             Left failure -> pure (DrvOutputFailed failure)
             Right (Just tv)
-              | acceptOutput outputFilter (outPath tv) -> do
+              | acceptOutput outputFilter (outBasename tv) -> do
                   recordTrace tk (BuildTrace btk tv)
                   addDeps (SourceTrace (rdiResolvedDrv info) outName) (rdiChildDeps info)
-                  pure (DrvOutputResolved (outPath tv) (Set.singleton tk))
+                  pure (DrvOutputResolved (outBasename tv) (Set.singleton tk))
             Right _ -> pure DrvOutputMissing
         Just OutDeferred ->
           pure (matchDet (Map.lookup outName (rdiDetOuts info)))
@@ -1021,7 +1021,7 @@ resolveGraphWithRootsM env roots = do
 
     lookupLocalTrace :: BuildTraceKey -> StateT GraphState m (Either ResolveFailure (Maybe BuildTraceValue))
     lookupLocalTrace btk = do
-      let tk = TraceKey (drvPath btk) (outputName btk)
+      let tk = TraceKey (drvBasename btk) (outputName btk)
       cache <- gets gsTraceCache
       case Map.lookup tk cache of
         Just (TraceMemoFound tv) -> pure (Right (Just tv))

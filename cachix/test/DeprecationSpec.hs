@@ -13,7 +13,7 @@ import Cachix.Client.Config qualified as Config
 import Cachix.Client.Deprecation
 import Cachix.Client.Env (createClientEnvWithNotices)
 import Cachix.Client.URI (parseURI)
-import Cachix.Types.Capabilities (Capabilities, buildTraceDependencies, publishBuildTraces)
+import Cachix.Types.Capabilities (Capabilities, publishBuildTraces)
 import Data.Aeson (eitherDecode)
 import Data.ByteString qualified as BS
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
@@ -135,8 +135,8 @@ spec = describe "Cachix.Client.Deprecation" $ do
     let caps :: Capabilities
         caps =
           either (panic . toS) identity $
-            eitherDecode "{\"publish-build-traces-alpha\":{\"deprecated\":true,\"message\":\"Upgrade cachix.\"},\"build-trace-dependencies-alpha\":{}}"
-    replicateM_ 3 $ emitCapabilityDeprecations tracker [publishBuildTraces, buildTraceDependencies] caps
+            eitherDecode "{\"publish-build-traces-alpha\":{\"deprecated\":true,\"message\":\"Upgrade cachix.\"}}"
+    replicateM_ 3 $ emitCapabilityDeprecations tracker [publishBuildTraces] caps
     readIORef emittedRef `shouldReturn` ["Upgrade cachix."]
   where
     respondDeprecated connection = do

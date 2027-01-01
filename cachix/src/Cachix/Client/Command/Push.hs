@@ -230,7 +230,7 @@ withPushParamsWithCacheInfo' env pushOpts name pushSecret m = do
         fromMaybe BinaryCache.ZSTD (head $ catMaybes [Options.compressionMethod pushOpts, compressionMethodBackend])
   Deprecation.emitCapabilityDeprecations
     (noticeTracker env)
-    [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
+    [Capabilities.publishBuildTraces]
     (pciCapabilities cacheInfo)
 
   withStore $ \store ->

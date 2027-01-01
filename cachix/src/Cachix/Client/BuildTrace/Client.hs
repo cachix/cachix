@@ -445,11 +445,9 @@ planPublishBatches traces deps =
     depChunks = splitDependencies (fromIntegral maxDependencyEdgesPerBatch) deps
 
 -- | Publish missing build traces and dependency edges for a 'ResolvedChain'.
--- Respects server capabilities:
---
--- * If @publish-build-traces@ is absent, does nothing.
--- * If @build-trace-dependencies@ is present, queries @\/build-traces\/missing@
---   first and sends @dependencies@ after publishing missing traces.
+-- Respects server capabilities: if @publish-build-traces@ is absent, it does
+-- nothing. Otherwise, it queries @\/build-traces\/missing@ first and sends
+-- @dependencies@ after publishing missing traces.
 publishResolvedChain ::
   ClientEnv ->
   Token ->
@@ -472,12 +470,8 @@ publishResolvedChain clientEnv token cacheName domain publicKeys mSigningKey cap
           []
           []
   | otherwise = do
-      let supportsDeps = Capabilities.hasCapability Capabilities.buildTraceDependencies caps
-          allKeys = Map.keys (rcTraces chain)
-      eMissing <-
-        if supportsDeps
-          then queryMissingBuildTraces clientEnv token cacheName allKeys
-          else pure (Right (Set.fromList allKeys, emptyPublishOutcomeReport))
+      let allKeys = Map.keys (rcTraces chain)
+      eMissing <- queryMissingBuildTraces clientEnv token cacheName allKeys
       case eMissing of
         Left fatalReport ->
           pure
@@ -498,12 +492,9 @@ publishResolvedChain clientEnv token cacheName domain publicKeys mSigningKey cap
                   Set.member tk missingKeys
                 ]
               allDeps =
-                if supportsDeps
-                  then
-                    [ mkDependencyEntry src (Set.toAscList ds)
-                    | (src, ds) <- Map.toAscList (rcDependencies chain)
-                    ]
-                  else []
+                [ mkDependencyEntry src (Set.toAscList ds)
+                | (src, ds) <- Map.toAscList (rcDependencies chain)
+                ]
               batches = planPublishBatches missingTraces allDeps
           combined <- publishSequentially missingReport Set.empty Set.empty batches
           pure

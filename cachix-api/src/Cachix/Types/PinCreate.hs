@@ -1,6 +1,5 @@
 module Cachix.Types.PinCreate where
 
-import Cachix.Nix.BuildTrace (BuildTraceKey)
 import Data.Aeson (FromJSON (..), Options (..), ToJSON (..), defaultOptions, genericParseJSON, genericToJSON)
 import qualified Data.OpenApi as OpenApi
 import qualified Data.Swagger as Swagger
@@ -17,8 +16,7 @@ data PinCreate = PinCreate
   { name :: Text,
     storePath :: Text,
     artifacts :: [Text],
-    keep :: Maybe Keep,
-    buildTraceRoots :: Maybe [BuildTraceKey]
+    keep :: Maybe Keep
   }
   deriving (Show, Eq, Generic, Swagger.ToSchema, OpenApi.ToSchema)
 

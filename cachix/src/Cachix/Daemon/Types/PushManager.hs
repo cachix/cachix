@@ -9,7 +9,7 @@ module Cachix.Daemon.Types.PushManager
     PushJob (..),
     BuildTraceState (..),
     JobStatus (..),
-    JobStats (..),
+    JobPhase (..),
     PushResult (..),
     OnPushEvent,
     Task (..),
@@ -127,9 +127,6 @@ instance Katip.KatipContext PushManager where
   getKatipNamespace = Log.getKatipNamespace <$> asks pmLogger
   localKatipNamespace f (PushManager m) = PushManager (local (\s -> s {pmLogger = Log.localKatipNamespace f (pmLogger s)}) m)
 
-data JobStatus = Queued | Running | Completed | Failed
-  deriving stock (Eq, Show)
-
 -- | Explicit lifecycle of build-trace resolution and publishing for a 'PushJob'.
 data BuildTraceState
   = -- | Newly queued job; build traces have not been planned yet.
@@ -144,22 +141,36 @@ data BuildTraceState
     TracesDone
   deriving stock (Eq, Show)
 
+-- | Coarse job status derived from 'JobPhase' for reporting.
+data JobStatus = Queued | Running | Completed | Failed
+  deriving stock (Eq, Show)
+
+-- | Lifecycle phase of a push job with its timestamps and, while active, its
+-- build-trace state. Terminal phases carry no build-trace state so illegal
+-- combinations cannot be represented.
+--
+-- Fields: @JobQueued createdAt traceState@; @JobRunning createdAt startedAt
+-- traceState@; @JobCompleted createdAt startedAt completedAt@; @JobFailed
+-- createdAt startedAt completedAt@.
+data JobPhase
+  = JobQueued UTCTime BuildTraceState
+  | JobRunning UTCTime UTCTime BuildTraceState
+  | JobCompleted UTCTime (Maybe UTCTime) UTCTime
+  | JobFailed UTCTime (Maybe UTCTime) UTCTime
+  deriving stock (Eq, Show)
+
 -- | A push request that has been queued for processing.
 data PushJob = PushJob
   { -- | A unique identifier for this push request.
     pushId :: Protocol.PushRequestId,
     -- | The original push request.
     pushRequest :: Protocol.PushRequest,
-    -- | The current status of the push job.
-    pushStatus :: JobStatus,
     -- | Paths that need to be pushed.
     pushQueue :: Set FilePath,
     -- | Track whether paths were pushed, skipped, or failed to push.
     pushResult :: PushResult,
-    -- | Timing stats for the push job.
-    pushStats :: JobStats,
-    -- | Explicit build-trace lifecycle state for this job.
-    pushBuildTraceState :: BuildTraceState
+    -- | Lifecycle phase with timestamps and active build-trace state.
+    pushPhase :: JobPhase
   }
   deriving stock (Eq, Show)
 
@@ -176,13 +187,6 @@ instance Semigroup PushResult where
 
 instance Monoid PushResult where
   mempty = PushResult mempty mempty mempty
-
-data JobStats = JobStats
-  { jsCreatedAt :: UTCTime,
-    jsStartedAt :: Maybe UTCTime,
-    jsCompletedAt :: Maybe UTCTime
-  }
-  deriving stock (Eq, Show)
 
 data TimeoutOptions = TimeoutOptions
   { -- | The maximum time to wait in seconds.

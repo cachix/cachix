@@ -4,6 +4,8 @@ module Cachix.Client.Command.Push
   ( push,
     pushStrategy,
     PushCacheInfo (..),
+    TraceFailurePolicy (..),
+    traceFailureExitCode,
     withPushParams,
     withPushParams',
     withPushParamsWithCacheInfo,
@@ -43,7 +45,6 @@ import Control.Exception.Safe (throwM)
 import Control.Retry (RetryStatus (rsIterNumber))
 import Data.ByteString qualified as BS
 import Data.Conduit qualified as Conduit
-import Data.Map.Strict qualified as Map
 import Data.String.Here
 import Data.Text qualified as T
 import Hercules.CNix (StorePath)
@@ -66,6 +67,30 @@ data PushCacheInfo = PushCacheInfo
   }
   deriving stock (Eq, Show)
 
+-- | Whether trace-publishing errors should fail the command.
+data TraceFailurePolicy = FailOnTraceErrors | IgnoreTraceErrors
+  deriving stock (Eq, Show)
+
+-- | Exit code required by a trace failure policy for a publish report.
+traceFailureExitCode :: TraceFailurePolicy -> BuildTrace.PublishOutcomeReport -> Maybe ExitCode
+traceFailureExitCode policy BuildTrace.PublishOutcomeReport {porErrors} =
+  case policy of
+    FailOnTraceErrors | not (null porErrors) -> Just (ExitFailure 3)
+    _ -> Nothing
+
+-- | Capability decision and server metadata for build-trace handling.
+data TraceHandling = TraceHandling
+  { thCacheInfo :: PushCacheInfo,
+    thSupportsTraces :: Bool
+  }
+
+traceHandlingFor :: PushCacheInfo -> TraceHandling
+traceHandlingFor cacheInfo =
+  TraceHandling
+    { thCacheInfo = cacheInfo,
+      thSupportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo)
+    }
+
 push :: Env -> PushOptions -> BinaryCacheName -> [Text] -> IO ()
 push env opts name cliPaths = do
   hasStdin <- not <$> hIsTerminalDevice stdin
@@ -81,9 +106,9 @@ push env opts name cliPaths = do
       (_, paths) -> return paths
   Progress.withConsoleRegions $
     withPushParamsWithCacheInfo env opts name $ \pushParams cacheInfo -> do
-      let store = pushParamsStore pushParams
-          caps = pciCapabilities cacheInfo
-          supportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces caps
+      let traceHandling = traceHandlingFor cacheInfo
+          store = pushParamsStore pushParams
+          supportsTraces = thSupportsTraces traceHandling
           rawFilePaths = map toS inputStorePaths
       BuildTrace.PushPlan {..} <- BuildTrace.planPushTargets store supportsTraces rawFilePaths
       forM_ (BuildTrace.rcWarnings ppChain) $ \w ->
@@ -94,27 +119,38 @@ push env opts name cliPaths = do
           (mapConcurrentlyBounded (numJobs opts))
           pushParams
           ppValidPaths
-      report <- publishTracesForChain env pushParams cacheInfo ppChain
-      reportBuildTraceOutcome env True report
-      let noTraces = Map.null (BuildTrace.rcTraces ppChain) && Map.null (BuildTrace.rcDependencies ppChain)
-      case (length inputStorePaths, length pushedPaths, noTraces) of
-        (0, _, _) -> putErrText "Nothing to push."
-        (_, 0, True) -> putErrText "Nothing to push - all store paths are already on Cachix."
-        _ -> putErrText "\nAll done."
+      report <-
+        if thSupportsTraces traceHandling
+          then publishTracesForChain env pushParams (thCacheInfo traceHandling) ppChain
+          else pure BuildTrace.emptyPublishOutcomeReport
+      reportBuildTraceOutcome env FailOnTraceErrors report
+      let noTraces = not (BuildTrace.resolvedChainHasWork ppChain)
+      if null inputStorePaths
+        then putErrText "Nothing to push."
+        else
+          if null pushedPaths && noTraces
+            then putErrText "Nothing to push - all store paths are already on Cachix."
+            else putErrText "\nAll done."
 
 publishTracesForPaths :: Env -> PushParams IO () -> PushCacheInfo -> [FilePath] -> IO ()
 publishTracesForPaths env pushParams cacheInfo paths =
-  when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo) && not (null paths)) $ do
-    chain <- BuildTrace.resolveChain (pushParamsStore pushParams) paths
-    publishChainAndReport env pushParams cacheInfo chain
+  let traceHandling = traceHandlingFor cacheInfo
+   in when (thSupportsTraces traceHandling && not (null paths)) $ do
+        chain <- BuildTrace.resolveChain (pushParamsStore pushParams) paths
+        publishChainAndReportWith env pushParams traceHandling chain
 
 publishChainAndReport :: Env -> PushParams IO () -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO ()
 publishChainAndReport env pushParams cacheInfo chain =
-  when (Capabilities.hasCapability Capabilities.publishBuildTraces (pciCapabilities cacheInfo)) $ do
-    forM_ (BuildTrace.rcWarnings chain) $ \w ->
-      putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
-    report <- publishTracesForChain env pushParams cacheInfo chain
-    reportBuildTraceOutcome env False report
+  let traceHandling = traceHandlingFor cacheInfo
+   in when (thSupportsTraces traceHandling) $
+        publishChainAndReportWith env pushParams traceHandling chain
+
+publishChainAndReportWith :: Env -> PushParams IO () -> TraceHandling -> BuildTrace.ResolvedChain -> IO ()
+publishChainAndReportWith env pushParams traceHandling chain = do
+  forM_ (BuildTrace.rcWarnings chain) $ \w ->
+    putErrText $ color Yellow $ "Warning: " <> BuildTrace.renderResolveWarning w
+  report <- publishTracesForChain env pushParams (thCacheInfo traceHandling) chain
+  reportBuildTraceOutcome env IgnoreTraceErrors report
 
 publishTracesForChain :: Env -> PushParams m r -> PushCacheInfo -> BuildTrace.ResolvedChain -> IO BuildTrace.PublishOutcomeReport
 publishTracesForChain env pushParams cacheInfo chain =
@@ -146,13 +182,12 @@ publishTracesForChainWith pushParams domain publicSigningKeys caps chain = do
     caps
     chain
 
-reportBuildTraceOutcome :: Env -> Bool -> BuildTrace.PublishOutcomeReport -> IO ()
-reportBuildTraceOutcome env failOnError report@BuildTrace.PublishOutcomeReport {porErrors} = do
+reportBuildTraceOutcome :: Env -> TraceFailurePolicy -> BuildTrace.PublishOutcomeReport -> IO ()
+reportBuildTraceOutcome env policy report@BuildTrace.PublishOutcomeReport {porErrors} = do
   BuildTrace.emitPublishReportWarnings (noticeTracker env) report
   forM_ porErrors $ \err ->
     putErrText $ color Red $ "Error: failed to publish build traces: " <> err
-  when (failOnError && not (null porErrors)) $
-    exitWith (ExitFailure 3)
+  for_ (traceFailureExitCode policy report) exitWith
 
 pushStrategy :: Store -> Maybe Token -> PushOptions -> Text -> BinaryCache.CompressionMethod -> StorePath -> PushStrategy IO ()
 pushStrategy store authToken opts name compressionMethod storePath =
@@ -214,7 +249,7 @@ withPushParamsWithCacheInfo' env pushOpts name pushSecret m = do
   mBinaryCache <- case pushSecret of
     PushSigningKey tok _ -> do
       res <- retryClientM (clientenv env) $ API.getCache cachixClient tok name
-      pure $ either (const Nothing) Just res
+      pure $ rightToMaybe res
     PushToken token -> do
       res <- retryClientM (clientenv env) $ API.getCache cachixClient token name
       case res of
@@ -230,7 +265,7 @@ withPushParamsWithCacheInfo' env pushOpts name pushSecret m = do
         fromMaybe BinaryCache.ZSTD (head $ catMaybes [Options.compressionMethod pushOpts, compressionMethodBackend])
   Deprecation.emitCapabilityDeprecations
     (noticeTracker env)
-    [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
+    [Capabilities.publishBuildTraces]
     (pciCapabilities cacheInfo)
 
   withStore $ \store ->

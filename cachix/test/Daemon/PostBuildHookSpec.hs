@@ -59,12 +59,23 @@ spec = do
         ("NIX_USER_CONF_FILES", conf) <- buildNixUserConfFilesEnv configPath
         conf `shouldBe` intercalate ":" [configPath, "/some/nix.conf"]
 
-    it "only forwards $DRV_PATH^* when build traces are enabled" $ do
-      let withoutTraces = postBuildHookScript False "/bin/cachix" "/tmp/daemon.sock"
-          withTraces = postBuildHookScript True "/bin/cachix" "/tmp/daemon.sock"
-      toS withoutTraces `shouldNotContain` "$DRV_PATH^*"
-      toS withoutTraces `shouldContain` "$OUT_PATHS"
-      toS withTraces `shouldContain` "$DRV_PATH^*"
+    it "only forwards $DRV_PATH^* in HookScriptForwardDrvPath mode" $ do
+      let outputsOnly = postBuildHookScript HookScriptOutputsOnly "/bin/cachix" "/tmp/daemon.sock"
+          forwardDrv = postBuildHookScript HookScriptForwardDrvPath "/bin/cachix" "/tmp/daemon.sock"
+      toS outputsOnly `shouldNotContain` "$DRV_PATH"
+      toS outputsOnly `shouldContain` "$OUT_PATHS"
+      toS forwardDrv `shouldContain` "set -- $OUT_PATHS"
+      toS forwardDrv `shouldContain` "if [ -n \"$DRV_PATH\" ]; then"
+      toS forwardDrv `shouldContain` "set -- \"$@\" \"$DRV_PATH^*\""
+      toS forwardDrv `shouldContain` "\"$@\""
+
+    it "shares the daemon push command template across hook modes" $ do
+      let outputsOnly = toS $ postBuildHookScript HookScriptOutputsOnly "/bin/cachix" "/tmp/daemon.sock"
+          forwardDrv = toS $ postBuildHookScript HookScriptForwardDrvPath "/bin/cachix" "/tmp/daemon.sock"
+      outputsOnly `shouldContain` "exec /bin/cachix daemon push"
+      forwardDrv `shouldContain` "exec /bin/cachix daemon push"
+      outputsOnly `shouldContain` "--socket /tmp/daemon.sock"
+      forwardDrv `shouldContain` "--socket /tmp/daemon.sock"
 
 withTempEnv :: (String, String) -> IO a -> IO a
 withTempEnv (envName, envValue) f = bracket setEnv unsetEnv (const f)

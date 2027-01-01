@@ -2,6 +2,7 @@ module Cachix.Nix.StorePathSpec where
 
 import Cachix.Nix.StorePath
 import Data.Aeson (eitherDecodeFileStrict, encode)
+import qualified Data.ByteString as BS
 import Protolude hiding (hash)
 import Test.Hspec
 
@@ -99,6 +100,20 @@ spec = do
     it "rejects a basename that does not end in .drv" $
       for_ ["-bar", "-bar.drv.chroot", "-bar.DRV"] $ \suffix ->
         parseDerivationBasename (hashPart <> suffix) `shouldBe` Nothing
+
+  describe "compressHash" $ do
+    it "rejects non-positive sizes instead of indexing out of bounds" $ do
+      compressHash 0 "abc" `shouldBe` Left "Expected a positive size for compressHash, got 0"
+      compressHash (-1) "abc" `shouldBe` Left "Expected a positive size for compressHash, got -1"
+
+    it "folds bytes modulo the requested size" $
+      compressHash 2 (BS.pack [1, 2, 3, 4]) `shouldBe` Right (BS.pack [2, 6])
+
+    it "pads when the digest is shorter than the size" $
+      compressHash 4 (BS.pack [1, 2]) `shouldBe` Right (BS.pack [1, 2, 0, 0])
+
+    it "handles an empty digest" $
+      compressHash 3 BS.empty `shouldBe` Right (BS.pack [0, 0, 0])
 
   -- Vectors from Nix 2.36. See doc/manual/source/protocols/store-path.md in
   -- Nix for the fingerprint grammar.

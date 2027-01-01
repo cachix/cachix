@@ -32,15 +32,12 @@ pin env pinOpts = do
         exitFailure
       Right sp -> storePathToPath store sp
   traverse_ (validateArtifact (toS storePath)) (pinArtifacts pinOpts)
-  -- Leave buildTraceRoots as Nothing so the server seeds the pin from the
-  -- build traces and output dependencies of the full NAR closure.
   let pinCreate =
         PinCreate.PinCreate
           { name = pinName pinOpts,
             storePath = toS storePath,
             artifacts = pinArtifacts pinOpts,
-            keep = pinKeep pinOpts,
-            buildTraceRoots = Nothing
+            keep = pinKeep pinOpts
           }
   void $
     escalate

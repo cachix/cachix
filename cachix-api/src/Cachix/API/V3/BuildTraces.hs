@@ -46,21 +46,28 @@ module Cachix.API.V3.BuildTraces
     TraceSignature (..),
     DependencySource (..),
     OnConflict (..),
+    defaultOnConflict,
+    onConflictToOptional,
     dependencySourceOptions,
     DependencyTargets (..),
+    dependencyTargetKeys,
     DependencyEntry (..),
     MissingTracesRequest (..),
     MissingTracesResponse (..),
     signaturesOf,
     TraceResult (..),
     TraceOutcome (..),
+    renderTraceKey,
 
     -- * Request
     BuildTraceBatch,
     makeBuildTraceBatch,
     makeBuildTraceBatchWithDeps,
     makeBuildTraceBatchWithOptions,
+    mergeBuildTracesWithDeps,
     buildTraceBatchOnConflict,
+    ItemIndex (..),
+    ItemCount (..),
     BatchError (..),
     renderBatchError,
     buildTraceBatchEntries,
@@ -80,6 +87,8 @@ module Cachix.API.V3.BuildTraces
     -- * Response
     BuildTraceResults,
     makeBuildTraceResults,
+    toTraceResult,
+    fromTraceResult,
     matchBuildTraceResults,
     ResultsMismatch (..),
     renderResultsMismatch,
@@ -112,7 +121,22 @@ import Cachix.Nix.StorePath
     renderOutputName,
   )
 import Cachix.Types.Session (Session)
-import Data.Aeson (FromJSON (..), Options (..), SumEncoding (..), ToJSON (..), camelTo2, genericParseJSON, genericToJSON, withObject, (.:), (.:?))
+import Data.Aeson
+  ( FromJSON (..),
+    Object,
+    Options (..),
+    SumEncoding (..),
+    ToJSON (..),
+    camelTo2,
+    genericParseJSON,
+    genericToJSON,
+    object,
+    withObject,
+    (.:),
+    (.:?),
+    (.=),
+  )
+import Data.Aeson.Types (Parser)
 import qualified Data.Graph as Graph
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -185,6 +209,17 @@ instance ToJSON OnConflict where
 instance FromJSON OnConflict where
   parseJSON = genericParseJSON onConflictOptions
 
+-- | The default conflict policy: reject the build trace and keep the stored
+-- mapping. Encoded requests omit this value.
+defaultOnConflict :: OnConflict
+defaultOnConflict = Reject
+
+-- | Encode an 'OnConflict' as an optional JSON field, omitting the default.
+onConflictToOptional :: OnConflict -> Maybe OnConflict
+onConflictToOptional = \case
+  Reject -> Nothing
+  Replace -> Just Replace
+
 -- | The @data@ object of a publish response, before validation. See
 -- 'BuildTraceResults'.
 data PublishResponse = PublishResponse
@@ -225,12 +260,23 @@ instance FromJSON DependencySource where
   parseJSON = genericParseJSON dependencySourceOptions
 
 -- | The direct dependency targets of a source node.
-data DependencyTargets = DependencyTargets
-  { traces :: Maybe [TraceKey]
-  }
+--
+-- A missing @traces@ field and an empty list both decode to an empty list, so
+-- encoders have one canonical representation: @{"traces": [...]}@.
+newtype DependencyTargets = DependencyTargets {traces :: [TraceKey]}
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
-  deriving (ToJSON, FromJSON) via Wire DependencyTargets
+
+-- | The dependency target keys, with no missing/empty distinction.
+dependencyTargetKeys :: DependencyTargets -> [TraceKey]
+dependencyTargetKeys (DependencyTargets keys) = keys
+
+instance ToJSON DependencyTargets where
+  toJSON (DependencyTargets keys) = object ["traces" .= keys]
+
+instance FromJSON DependencyTargets where
+  parseJSON = withObject "DependencyTargets" $ \obj ->
+    DependencyTargets . fromMaybe [] <$> obj .:? "traces"
 
 -- | Direct 1-hop dependencies from a build trace or cached store output to
 -- build traces.
@@ -291,16 +337,55 @@ data TraceSignature = TraceSignature {keyName :: KeyName, sig :: SignatureBytes}
   deriving anyclass (NFData)
   deriving (ToJSON, FromJSON) via Wire TraceSignature
 
--- | What the server did with one build trace. Only a rejected build trace has
--- @errors@.
-data TraceResult = TraceResult
-  { key :: TraceKey,
-    outcome :: Open TraceOutcome,
-    errors :: Maybe (NonEmpty (OrUnknown BuildTraceError))
-  }
+-- | What the server did with one build trace.
+--
+-- Only 'RejectedResult' carries errors, and it always carries at least one.
+-- The wire format is @{"key": ..., "outcome": ...}@, plus @errors@ exactly for
+-- rejected results. Decoding a combination that violates this rule is an error.
+data TraceResult
+  = StoredResult TraceKey
+  | RejectedResult TraceKey (NonEmpty (OrUnknown BuildTraceError))
+  | UnknownResult TraceKey Text
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
-  deriving (ToJSON, FromJSON) via Wire TraceResult
+
+instance ToJSON TraceResult where
+  toJSON = \case
+    StoredResult key ->
+      object
+        [ "key" .= key,
+          "outcome" .= (Recognized Stored :: Open TraceOutcome)
+        ]
+    RejectedResult key errors ->
+      object
+        [ "key" .= key,
+          "outcome" .= (Recognized Rejected :: Open TraceOutcome),
+          "errors" .= errors
+        ]
+    UnknownResult key name ->
+      object
+        [ "key" .= key,
+          "outcome" .= (Unrecognized name :: Open TraceOutcome)
+        ]
+
+instance FromJSON TraceResult where
+  parseJSON = withObject "TraceResult" parseTraceResult
+
+parseTraceResult :: Object -> Parser TraceResult
+parseTraceResult obj = do
+  key <- obj .: "key"
+  outcome <- obj .: "outcome"
+  rawErrors <- obj .:? "errors" :: Parser (Maybe [OrUnknown BuildTraceError])
+  case (outcome, rawErrors) of
+    (Recognized Stored, Nothing) -> pure (StoredResult key)
+    (Recognized Stored, Just _) -> Prelude.fail "A stored build trace must not have errors"
+    (Recognized Rejected, Nothing) -> Prelude.fail "A rejected build trace must have errors"
+    (Recognized Rejected, Just errors) ->
+      case nonEmpty errors of
+        Just found -> pure (RejectedResult key found)
+        Nothing -> Prelude.fail "A rejected build trace must have at least one error"
+    (Unrecognized name, Nothing) -> pure (UnknownResult key name)
+    (Unrecognized _, Just _) -> Prelude.fail "An unknown build trace outcome must not have errors"
 
 data TraceOutcome = Stored | Rejected
   deriving stock (Eq, Show, Enum, Bounded, Generic)
@@ -308,13 +393,13 @@ data TraceOutcome = Stored | Rejected
   deriving (ToJSON, FromJSON) via Wire TraceOutcome
 
 -- | The key in the syntax that Nix uses for an output of a derivation:
--- @\<hash\>-hello.drv^out@. For messages.
-renderKey :: TraceKey -> Text
-renderKey TraceKey {drvBasename, outputName} = renderDerivationBasename drvBasename <> "^" <> renderOutputName outputName
+-- @\<hash\>-hello.drv^out@.
+renderTraceKey :: TraceKey -> Text
+renderTraceKey TraceKey {drvBasename, outputName} = renderDerivationBasename drvBasename <> "^" <> renderOutputName outputName
 
 renderDependencySource :: DependencySource -> Text
 renderDependencySource = \case
-  SourceTrace {drvBasename, outputName} -> renderKey (TraceKey drvBasename outputName)
+  SourceTrace {drvBasename, outputName} -> renderTraceKey (TraceKey drvBasename outputName)
   SourceOutput {outBasename} -> renderBasename outBasename
 
 -- | The signatures of a build trace.
@@ -344,59 +429,89 @@ maxSignaturesPerBuildTrace = 16
 maxDependencyEdgesPerBatch = 4096
 maxMissingKeysPerBatch = 2048
 
--- | Why a publish request is not a valid batch. Each position is an index in
--- its input list.
+-- | A zero-based position in an input list.
+newtype ItemIndex = ItemIndex Natural
+  deriving stock (Eq, Ord, Show)
+  deriving newtype (Num, Enum, NFData)
+
+-- | A number of items in an input list.
+newtype ItemCount = ItemCount Natural
+  deriving stock (Eq, Ord, Show)
+  deriving newtype (Num, Enum, NFData)
+
+-- | Why a publish request is not a valid batch.
 data BatchError
-  = -- | Two build traces have the same key but different output paths. The fields
-    -- are the key, the position of the first build trace, and the position of the
-    -- later one.
-    ConflictingOutputs TraceKey Natural Natural
+  = -- | Two build traces have the same key but different output paths.
+    ConflictingOutputs
+      { errorKey :: TraceKey,
+        firstIndex :: ItemIndex,
+        laterIndex :: ItemIndex
+      }
   | -- | Two build traces have the same derivation hash and output name, but
-    -- different derivation basenames. The fields are the later key, the position
-    -- of the first build trace, and the position of the later one.
-    ConflictingDerivationPath TraceKey Natural Natural
+    -- different derivation basenames.
+    ConflictingDerivationPath
+      { errorKey :: TraceKey,
+        firstIndex :: ItemIndex,
+        laterIndex :: ItemIndex
+      }
   | -- | The number of different keys.
-    TooManyTraces Natural
+    TooManyTraces {traceCount :: ItemCount}
   | -- | The key, the position of its first build trace, and the number of different
     -- signatures.
-    TooManySignatures TraceKey Natural Natural
+    TooManySignatures
+      { errorKey :: TraceKey,
+        traceIndex :: ItemIndex,
+        signatureCount :: ItemCount
+      }
   | -- | Total distinct dependency edges exceed 'maxDependencyEdgesPerBatch'.
-    TooManyDependencies Natural
-  | -- | A dependency entry lists its own source node as a target. Fields are
-    -- the source node, entry index in @dependencies@, and target index within
-    -- @depends_on.traces@.
-    SelfDependency DependencySource Natural Natural
+    TooManyDependencies {dependencyCount :: ItemCount}
+  | -- | A dependency entry lists its own source node as a target.
+    SelfDependency
+      { sourceKey :: DependencySource,
+        entryIndex :: ItemIndex,
+        targetIndex :: ItemIndex
+      }
   | -- | The @dependencies@ in this batch contain a cycle.
-    DependencyCycle (NonEmpty TraceKey)
+    DependencyCycle {cycleKeys :: NonEmpty TraceKey}
   deriving stock (Eq, Show)
 
 data NodeHashKey
-  = HashTrace StorePathHashPart OutputName
-  | HashOutput StorePathHashPart
+  = HashTrace
+      { traceHash :: StorePathHashPart,
+        traceOutput :: OutputName
+      }
+  | HashOutput {outputHash :: StorePathHashPart}
   deriving stock (Eq, Ord)
 
--- | Merge the build traces that have the same key and output path, validate
--- dependencies, and find all errors. If there are errors, do not use the batch.
-mergeBuildTracesWithDeps :: OnConflict -> [Trace] -> [DependencyEntry] -> ([BatchError], BuildTraceBatch)
-mergeBuildTracesWithDeps onConflict traces deps =
-  ( conflicts <> sizeErrors <> signatureErrors <> selfLoopErrors <> depSizeErrors <> cycleErrors,
-    BuildTraceBatch
-      { batchTraces = Map.fromList [(k, v) | (_, k, v) <- Map.elems entries],
-        batchDependencies = depMap,
-        batchOnConflict = onConflict
-      }
-  )
+-- | Merge the build traces that have the same key and output path and validate
+-- dependencies. 'Left' has all errors; on 'Right' the batch is valid and can be
+-- used to create a 'BuildTraceBatch'.
+validateBuildTracesWithDeps :: [Trace] -> [DependencyEntry] -> Either (NonEmpty BatchError) (Map TraceKey TraceValue, Map DependencySource (Set TraceKey))
+validateBuildTracesWithDeps traces deps =
+  case nonEmpty allErrors of
+    Just errors -> Left errors
+    Nothing -> Right (tracesMap, depMap)
   where
     traceHashKey :: TraceKey -> (StorePathHashPart, OutputName)
     traceHashKey TraceKey {drvBasename, outputName} = (derivationBasenameHash drvBasename, outputName)
 
+    hashTraceKey :: DerivationBasename -> OutputName -> NodeHashKey
+    hashTraceKey drvBasename outputName =
+      HashTrace
+        { traceHash = derivationBasenameHash drvBasename,
+          traceOutput = outputName
+        }
+
+    hashOutputKey :: Basename -> NodeHashKey
+    hashOutputKey outBasename = HashOutput {outputHash = basenameHash outBasename}
+
     sourceHashKey :: DependencySource -> NodeHashKey
     sourceHashKey = \case
-      SourceTrace {drvBasename, outputName} -> HashTrace (derivationBasenameHash drvBasename) outputName
-      SourceOutput {outBasename} -> HashOutput (basenameHash outBasename)
+      SourceTrace {drvBasename, outputName} -> hashTraceKey drvBasename outputName
+      SourceOutput {outBasename} -> hashOutputKey outBasename
 
     targetHashKey :: TraceKey -> NodeHashKey
-    targetHashKey TraceKey {drvBasename, outputName} = HashTrace (derivationBasenameHash drvBasename) outputName
+    targetHashKey TraceKey {drvBasename, outputName} = hashTraceKey drvBasename outputName
 
     sourceAsTarget :: DependencySource -> Maybe TraceKey
     sourceAsTarget = \case
@@ -427,10 +542,10 @@ mergeBuildTracesWithDeps onConflict traces deps =
       where
         TraceValue {outBasename = newOutBasename} = new
     distinct = Set.toAscList . Set.fromList
-    sizeErrors = [TooManyTraces (count entries) | count entries > maxBuildTracesPerBatch]
+    sizeErrors = [TooManyTraces (ItemCount (count entries)) | count entries > maxBuildTracesPerBatch]
     signatureErrors =
       map snd . sortOn fst $
-        [ (position, TooManySignatures key position (count (signaturesOf value)))
+        [ (position, TooManySignatures key position (ItemCount (count (signaturesOf value))))
         | (position, key, value) <- Map.elems entries,
           count (signaturesOf value) > maxSignaturesPerBuildTrace
         ]
@@ -440,11 +555,11 @@ mergeBuildTracesWithDeps onConflict traces deps =
         [ case from of
             SourceTrace {} ->
               [ SelfDependency from entryIdx depIdx
-              | (depIdx, child) <- zip [0 ..] (fromMaybe [] mTraces),
+              | (depIdx, child) <- zip [0 ..] (dependencyTargetKeys dependsOn),
                 sourceHashKey from == targetHashKey child
               ]
             SourceOutput {} -> []
-        | (entryIdx, DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces}}) <- zip [0 ..] deps
+        | (entryIdx, DependencyEntry {from, dependsOn}) <- zip [0 ..] deps
         ]
 
     -- Group dependencies by full DependencySource and full TraceKey so
@@ -456,9 +571,9 @@ mergeBuildTracesWithDeps onConflict traces deps =
       Map.filter (not . Set.null) $
         foldl' addGroup Map.empty deps
       where
-        addGroup acc DependencyEntry {from, dependsOn = DependencyTargets {traces = mTraces}} =
+        addGroup acc DependencyEntry {from, dependsOn} =
           let pHash = sourceHashKey from
-              targets = Set.fromList [t | t <- fromMaybe [] mTraces, targetHashKey t /= pHash]
+              targets = Set.fromList [t | t <- dependencyTargetKeys dependsOn, targetHashKey t /= pHash]
            in Map.insertWith Set.union from targets acc
 
     cycleGraph :: Map NodeHashKey (TraceKey, Set NodeHashKey)
@@ -474,7 +589,7 @@ mergeBuildTracesWithDeps onConflict traces deps =
                in Map.insertWith (\(kOld, sOld) (_, sNew) -> (kOld, Set.union sOld sNew)) hk (srcKey, targetHashes) acc
 
     depEdgeCount = foldl' (\acc s -> acc + count s) 0 depMap
-    depSizeErrors = [TooManyDependencies depEdgeCount | depEdgeCount > maxDependencyEdgesPerBatch]
+    depSizeErrors = [TooManyDependencies (ItemCount depEdgeCount) | depEdgeCount > maxDependencyEdgesPerBatch]
 
     cycleErrors =
       [ DependencyCycle cycleKeys
@@ -485,6 +600,18 @@ mergeBuildTracesWithDeps onConflict traces deps =
             ],
         Just cycleKeys <- [nonEmpty nodes]
       ]
+
+    allErrors = conflicts <> sizeErrors <> signatureErrors <> selfLoopErrors <> depSizeErrors <> cycleErrors
+
+    tracesMap = Map.fromList [(k, v) | (_, k, v) <- Map.elems entries]
+
+-- | Merge the build traces that have the same key and output path, validate
+-- dependencies, and find all errors. If there are errors, no batch is
+-- returned.
+mergeBuildTracesWithDeps :: OnConflict -> [Trace] -> [DependencyEntry] -> Either (NonEmpty BatchError) BuildTraceBatch
+mergeBuildTracesWithDeps onConflict traces deps = do
+  (batchTraces, batchDependencies) <- validateBuildTracesWithDeps traces deps
+  pure BuildTraceBatch {batchTraces, batchDependencies, batchOnConflict = onConflict}
 
 -- | 'length' as a 'Natural'.
 count :: (Foldable f) => f a -> Natural
@@ -501,9 +628,7 @@ makeBuildTraceBatchWithDeps = makeBuildTraceBatchWithOptions Reject
 
 -- | Make a batch with build traces, dependency edges, and a conflict policy.
 makeBuildTraceBatchWithOptions :: OnConflict -> [Trace] -> [DependencyEntry] -> Either (NonEmpty BatchError) BuildTraceBatch
-makeBuildTraceBatchWithOptions onConflict traces deps = case mergeBuildTracesWithDeps onConflict traces deps of
-  (problem : problems, _) -> Left (problem :| problems)
-  ([], batch) -> Right batch
+makeBuildTraceBatchWithOptions = mergeBuildTracesWithDeps
 
 -- | The conflict policy of the batch.
 buildTraceBatchOnConflict :: BuildTraceBatch -> OnConflict
@@ -511,13 +636,13 @@ buildTraceBatchOnConflict BuildTraceBatch {batchOnConflict} = batchOnConflict
 
 renderBatchError :: BatchError -> Text
 renderBatchError = \case
-  ConflictingOutputs key _ _ -> "Build trace " <> renderKey key <> " has two different output paths in the request"
-  ConflictingDerivationPath key _ _ -> "Build trace " <> renderKey key <> " has a different derivation basename than another build trace with the same derivation hash in the request"
+  ConflictingOutputs key _ _ -> "Build trace " <> renderTraceKey key <> " has two different output paths in the request"
+  ConflictingDerivationPath key _ _ -> "Build trace " <> renderTraceKey key <> " has a different derivation basename than another build trace with the same derivation hash in the request"
   TooManyTraces _ -> "Too many build traces: a request can have at most " <> show maxBuildTracesPerBatch
-  TooManySignatures key _ _ -> "Too many signatures for build trace " <> renderKey key <> ": a build trace can have at most " <> show maxSignaturesPerBuildTrace
+  TooManySignatures key _ _ -> "Too many signatures for build trace " <> renderTraceKey key <> ": a build trace can have at most " <> show maxSignaturesPerBuildTrace
   TooManyDependencies _ -> "Too many dependency edges: a request can have at most " <> show maxDependencyEdgesPerBatch
   SelfDependency src _ _ -> "Dependency source " <> renderDependencySource src <> " cannot depend on itself"
-  DependencyCycle nodes -> "Build trace dependencies contain a cycle involving " <> Text.intercalate ", " (map renderKey (toList nodes))
+  DependencyCycle nodes -> "Build trace dependencies contain a cycle involving " <> Text.intercalate ", " (map renderTraceKey (toList nodes))
 
 -- | The build traces in the batch, sorted by key.
 buildTraceBatchEntries :: BuildTraceBatch -> [Trace]
@@ -528,16 +653,10 @@ buildTraceBatchDependencies :: BuildTraceBatch -> [DependencyEntry]
 buildTraceBatchDependencies BuildTraceBatch {batchDependencies} =
   [ DependencyEntry
       { from = parent,
-        dependsOn =
-          DependencyTargets
-            { traces = nonEmptyList (Set.toAscList children)
-            }
+        dependsOn = DependencyTargets (Set.toAscList children)
       }
   | (parent, children) <- Map.toAscList batchDependencies
   ]
-  where
-    nonEmptyList [] = Nothing
-    nonEmptyList xs = Just xs
 
 instance ToJSON BuildTraceBatch where
   toJSON batch@BuildTraceBatch {batchOnConflict} =
@@ -551,9 +670,7 @@ instance ToJSON BuildTraceBatch where
               dependencies = case deps of
                 [] -> Nothing
                 xs -> Just xs,
-              onConflict = case batchOnConflict of
-                Reject -> Nothing
-                Replace -> Just Replace
+              onConflict = onConflictToOptional batchOnConflict
             }
 
 -- * Missing request
@@ -564,12 +681,12 @@ newtype MissingTracesBatch = MissingTracesBatch [TraceKey]
   deriving newtype (NFData)
 
 data MissingBatchError
-  = TooManyMissingKeys Natural
+  = TooManyMissingKeys {missingKeyCount :: ItemCount}
   deriving stock (Eq, Show)
 
 makeMissingTracesBatch :: [TraceKey] -> Either (NonEmpty MissingBatchError) MissingTracesBatch
 makeMissingTracesBatch ks
-  | uniqueCount > maxMissingKeysPerBatch = Left (TooManyMissingKeys uniqueCount :| [])
+  | uniqueCount > maxMissingKeysPerBatch = Left (TooManyMissingKeys (ItemCount uniqueCount) :| [])
   | otherwise = Right (MissingTracesBatch uniqueKeys)
   where
     uniqueKeys = Set.toAscList (Set.fromList ks)
@@ -637,34 +754,33 @@ matchBuildTraceResults BuildTraceBatch {batchTraces} (BuildTraceResults results)
 
 renderResultsMismatch :: ResultsMismatch -> Text
 renderResultsMismatch = \case
-  MissingResult key -> "The response has no result for build trace " <> renderKey key
-  UnexpectedResult key -> "The response has a result for build trace " <> renderKey key <> ", which was not in the request"
+  MissingResult key -> "The response has no result for build trace " <> renderTraceKey key
+  UnexpectedResult key -> "The response has a result for build trace " <> renderTraceKey key <> ", which was not in the request"
 
 toTraceResult :: TraceKey -> BuildTraceOutcome -> TraceResult
 toTraceResult key = \case
-  OutcomeStored -> TraceResult {key, outcome = Recognized Stored, errors = Nothing}
-  OutcomeRejected found -> TraceResult {key, outcome = Recognized Rejected, errors = Just found}
-  OutcomeUnknown name -> TraceResult {key, outcome = Unrecognized name, errors = Nothing}
+  OutcomeStored -> StoredResult key
+  OutcomeRejected found -> RejectedResult key found
+  OutcomeUnknown name -> UnknownResult key name
 
--- | 'Nothing' if the result is @rejected@ but has no errors.
-fromTraceResult :: TraceResult -> Maybe (TraceKey, BuildTraceOutcome)
-fromTraceResult TraceResult {key, outcome, errors} =
-  (,) key <$> case outcome of
-    Recognized Stored -> Just OutcomeStored
-    Recognized Rejected -> OutcomeRejected <$> errors
-    Unrecognized name -> Just (OutcomeUnknown name)
+-- | Convert a wire result without any possibility of failure.
+fromTraceResult :: TraceResult -> (TraceKey, BuildTraceOutcome)
+fromTraceResult = \case
+  StoredResult key -> (key, OutcomeStored)
+  RejectedResult key errors -> (key, OutcomeRejected errors)
+  UnknownResult key name -> (key, OutcomeUnknown name)
 
 -- | Encodes as @{"results": [...]}@.
 instance ToJSON BuildTraceResults where
   toJSON (BuildTraceResults results) =
     toJSON PublishResponse {results = uncurry toTraceResult <$> Map.toAscList results}
 
--- | Fails if a rejected build trace has no errors, or if a key has two results.
+-- | Fails if a key has two results.
 instance FromJSON BuildTraceResults where
   parseJSON found = do
     PublishResponse {results = rawResults} <- parseJSON found
-    results <- maybe (Prelude.fail "A rejected build trace has no errors") pure (traverse fromTraceResult rawResults)
-    let byKey = Map.fromList results
+    let results = map fromTraceResult rawResults
+        byKey = Map.fromList results
     when (Map.size byKey /= length results) $
       Prelude.fail "The response has more than one result for the same build trace key"
     pure (BuildTraceResults byKey)

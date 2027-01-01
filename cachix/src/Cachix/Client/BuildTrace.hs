@@ -10,17 +10,34 @@
 module Cachix.Client.BuildTrace
   ( -- * Resolved trace chain & push target planning
     ResolvedChain (..),
+    resolvedChainHasWork,
+    rcOutputPaths,
+    rcCaDrvInputs,
     emptyResolvedChain,
     combineResolvedChains,
     pruneChainToOutputs,
     pruneChainToStorePaths,
+    StoreObjectRef (..),
+    StoreDrvRef (..),
+    renderStoreObjectRef,
+    renderStoreDrvRef,
+    RootWitness (..),
     ResolveWarning (..),
     renderResolveWarning,
+    TraceSupport (..),
     PushPlan (..),
-    resolvePushTarget,
+    PushArg (..),
+    PushSpec (..),
+    parsePushArg,
+    renderResolvedPushSpec,
     resolveChain,
+    resolveChainWith,
     planPushTargets,
+    planPushTargetsWith,
+    resolvePushTarget,
+    CaRelevance (..),
     isCaRelevantDrv,
+    classifyCaRelevantDrv,
 
     -- * Publishing
     PublishOutcomeReport (..),
@@ -38,10 +55,15 @@ module Cachix.Client.BuildTrace
     DrvInputNode (..),
     DrvSummary (..),
     ResolvedInputSrc (..),
+    ResolvedInputDeriver (..),
     DrvOutputSelection (..),
     PushTarget (..),
     ResolvedPushTarget (..),
     GraphRoot (..),
+    CaSupport (..),
+    DrvResolution (..),
+    classifyDrv,
+    OutputFilter (..),
     parsePushTarget,
     renderDrvOutputSelection,
     renderResolvedPushTarget,
@@ -126,7 +148,16 @@ resolvePushTargetWithStorePath store = \case
 -- | Resolve build traces and 1-hop dependency edges for a mix of
 -- @<drv>^<outputs>@ specs, bare @.drv@ paths, and realized output store paths.
 resolveChain :: Store -> [FilePath] -> IO ResolvedChain
-resolveChain store rawPaths = ppChain <$> planPushTargets store True rawPaths
+resolveChain store rawPaths = resolveChainWith store TraceSupported (PushArg <$> rawPaths)
+
+-- | Whether the remote cache supports build-trace uploads and queries.
+data TraceSupport
+  = TraceSupported
+  | TraceUnsupported
+  deriving stock (Eq, Show)
+
+resolveChainWith :: Store -> TraceSupport -> [PushArg] -> IO ResolvedChain
+resolveChainWith store support args = (\(_, _, chain) -> chain) <$> planPush store support args
 
 -- | Plan the validated 'StorePath's to upload and the build-trace chain to
 -- publish for a list of CLI or daemon push arguments.
@@ -142,106 +173,147 @@ resolveChain store rawPaths = ppChain <$> planPushTargets store True rawPaths
 --   @ValidPathInfo.deriver@ when the server supports build traces.
 -- * The returned 'ppChain' is already pruned to outputs present in 'ppValidPaths'.
 planPushTargets :: Store -> Bool -> [FilePath] -> IO PushPlan
-planPushTargets _ _ [] = pure (PushPlan [] [] emptyResolvedChain)
-planPushTargets store supportsTraces rawPaths = do
-  let parsed = [(fp, parsePushTarget fp) | fp <- rawPaths]
-      parseWarnings = [DerivationLoadFailed fp err | (fp, Left err) <- parsed]
-      validTargets = [(fp, t) | (fp, Right t) <- parsed]
-      hasExplicitDrv = any (\(_, t) -> case t of TargetDrvOutputs {} -> True; _ -> False) validTargets
-  if not supportsTraces && not hasExplicitDrv
-    then do
-      (invalidPaths, validPaths) <- CNix.resolveStorePaths store [fp | (fp, _) <- validTargets]
-      pure
-        PushPlan
-          { ppValidPaths = validPaths,
-            ppInvalidPaths = invalidPaths,
-            ppChain = emptyResolvedChain {rcWarnings = parseWarnings}
-          }
-    else do
-      resolved <- for validTargets $ \(rawFp, target) -> do
-        res <- resolvePushTargetWithStorePath store target
-        pure (rawFp, target, res)
-      let explicitDrvs =
-            [ (drvBase, sel)
-            | (_, _, Right (_, ResolvedDrvOutputs _ drvBase sel)) <- resolved
-            ]
-          bareDrvs =
-            [ (sp, drvBase)
-            | (_, _, Right (sp, ResolvedBareDrv _ drvBase)) <- resolved
-            ]
-          outputPaths =
-            [ (sp, resolvedFp, outBase)
-            | (_, _, Right (sp, ResolvedOutputPath resolvedFp outBase)) <- resolved
-            ]
-          invalidStorePaths =
-            [ (rawFp, err)
-            | (rawFp, target, Left err) <- resolved,
-              case target of TargetDrvOutputs {} -> False; _ -> True
-            ]
-          invalidExplicitWarnings =
-            [ DerivationLoadFailed drvFp (CNix.formatStorePathError err)
-            | (_, TargetDrvOutputs drvFp _, Left err) <- resolved
-            ]
-      if not supportsTraces
-        then do
-          chain <-
-            resolveDrvRoots
-              store
-              [ExplicitDrvRoot drvBase sel | (drvBase, sel) <- explicitDrvs]
-              []
-          (invalidDrvOuts, validDrvOuts) <- CNix.resolveStorePaths store (rcOutputPaths chain)
-          let allValid =
-                ordNub $
-                  [sp | (sp, _, _) <- outputPaths]
-                    <> [sp | (sp, _) <- bareDrvs]
-                    <> validDrvOuts
-              trimmedChain =
-                emptyResolvedChain
-                  { rcOutputPaths = rcOutputPaths chain,
-                    rcWarnings = parseWarnings <> invalidExplicitWarnings <> rcWarnings chain
-                  }
-          pure
-            PushPlan
-              { ppValidPaths = allValid,
-                ppInvalidPaths = invalidStorePaths <> invalidDrvOuts,
-                ppChain = trimmedChain
+planPushTargets store supportsTraces rawPaths =
+  planPushTargetsWith
+    store
+    (if supportsTraces then TraceSupported else TraceUnsupported)
+    (PushArg <$> rawPaths)
+
+planPushTargetsWith :: Store -> TraceSupport -> [PushArg] -> IO PushPlan
+planPushTargetsWith store support args = do
+  (validPaths, invalidPaths, chain) <- planPush store support args
+  pure
+    PushPlan
+      { ppValidPaths = validPaths,
+        ppInvalidPaths = invalidPaths,
+        ppChain = chain
+      }
+
+data TargetResolution = TargetResolution
+  { trWarnings :: [ResolveWarning],
+    trExplicitDrvs :: [(DerivationBasename, DrvOutputSelection)],
+    trBareDrvs :: [(StorePath, DerivationBasename)],
+    trOutputPaths :: [(StorePath, FilePath, Basename)],
+    trInvalidStorePaths :: [(FilePath, CNix.StorePathError)],
+    trInvalidExplicitWarnings :: [ResolveWarning]
+  }
+
+parseTargets :: [PushArg] -> ([(FilePath, PushTarget)], [ResolveWarning])
+parseTargets args =
+  let parsed = [(unPushArg arg, parsePushArg arg) | arg <- args]
+   in ( [(fp, target) | (fp, Right target) <- parsed],
+        [InvalidPushTarget fp err | (fp, Left err) <- parsed]
+      )
+
+resolveTargets :: Store -> [ResolveWarning] -> [(FilePath, PushTarget)] -> IO TargetResolution
+resolveTargets store parseWarnings validTargets = do
+  storeDir <- decodeUtf8With lenientDecode <$> Store.storeDir store
+  resolved <- for validTargets $ \(rawFp, target) -> do
+    res <- resolvePushTargetWithStorePath store target
+    pure (rawFp, target, res)
+  pure
+    TargetResolution
+      { trWarnings = parseWarnings,
+        trExplicitDrvs =
+          [ (drvBase, sel)
+          | (_, _, Right (_, ResolvedDrvOutputs _ drvBase sel)) <- resolved
+          ],
+        trBareDrvs =
+          [ (sp, drvBase)
+          | (_, _, Right (sp, ResolvedBareDrv _ drvBase)) <- resolved
+          ],
+        trOutputPaths =
+          [ (sp, resolvedFp, outBase)
+          | (_, _, Right (sp, ResolvedOutputPath resolvedFp outBase)) <- resolved
+          ],
+        trInvalidStorePaths =
+          [ (rawFp, err)
+          | (rawFp, target, Left err) <- resolved,
+            case target of TargetDrvOutputs {} -> False; _ -> True
+          ],
+        trInvalidExplicitWarnings =
+          [ explicitDrvWarning storeDir drvFp (CNix.formatStorePathError err)
+          | (_, TargetDrvOutputs drvFp _, Left err) <- resolved
+          ]
+      }
+  where
+    explicitDrvWarning storeDir drvFp err = case parseDerivationBasename (toS (takeFileName drvFp)) of
+      Just drvBase -> DerivationLoadFailed (StoreDrvRef storeDir drvBase) err
+      Nothing -> InvalidPushTarget drvFp err
+
+-- | Shared planning core returning @(validPaths, invalidPaths, chain)@ so
+-- 'resolveChainWith' does not need to construct a 'PushPlan'.
+planPush :: Store -> TraceSupport -> [PushArg] -> IO ([StorePath], [(FilePath, CNix.StorePathError)], ResolvedChain)
+planPush _ _ [] = pure ([], [], emptyResolvedChain)
+planPush store support args = do
+  let (validTargets, parseWarnings) = parseTargets args
+      hasExplicitDrv =
+        any (\(_, target) -> case target of TargetDrvOutputs {} -> True; _ -> False) validTargets
+  case support of
+    TraceUnsupported
+      | not hasExplicitDrv -> do
+          (invalidPaths, validPaths) <- CNix.resolveStorePaths store [fp | (fp, _) <- validTargets]
+          pure (validPaths, invalidPaths, emptyResolvedChain {rcWarnings = parseWarnings})
+    _ -> do
+      targets <- resolveTargets store parseWarnings validTargets
+      planResolvedTargets store support targets
+
+planResolvedTargets ::
+  Store ->
+  TraceSupport ->
+  TargetResolution ->
+  IO ([StorePath], [(FilePath, CNix.StorePathError)], ResolvedChain)
+planResolvedTargets store support TargetResolution {..} =
+  case support of
+    TraceUnsupported -> do
+      chain <-
+        resolveDrvRoots
+          store
+          [ExplicitDrvRoot drvBase sel | (drvBase, sel) <- trExplicitDrvs]
+          []
+      (invalidDrvOuts, validDrvOuts) <- CNix.resolveStorePaths store (rcOutputPaths chain)
+      let allValid =
+            ordNub $
+              [sp | (sp, _, _) <- trOutputPaths]
+                <> [sp | (sp, _) <- trBareDrvs]
+                <> validDrvOuts
+          trimmedChain =
+            emptyResolvedChain
+              { rcOutputs = rcOutputs chain,
+                rcWarnings = trWarnings <> trInvalidExplicitWarnings <> rcWarnings chain
               }
-        else do
-          chain0 <-
-            resolveDrvRoots
-              store
-              ( [ExplicitDrvRoot drvBase sel | (drvBase, sel) <- explicitDrvs]
-                  <> [BareDrvRoot drvBase | (_, drvBase) <- bareDrvs]
-              )
-              [(resolvedFp, outBase) | (_, resolvedFp, outBase) <- outputPaths]
-          let chain = chain0 {rcWarnings = parseWarnings <> invalidExplicitWarnings <> rcWarnings chain0}
-              legacyBareDrvs =
-                [ sp
-                | (sp, drvBase) <- bareDrvs,
-                  not (Set.member drvBase (rcCaDrvInputs chain))
-                ]
-              alreadyValidSet = Set.fromList [resolvedFp | (_, resolvedFp, _) <- outputPaths]
-              newDrvOutputPaths = [fp | fp <- rcOutputPaths chain, not (Set.member fp alreadyValidSet)]
-          (invalidDrvOuts, validDrvOuts) <- CNix.resolveStorePaths store newDrvOutputPaths
-          let allValid =
-                ordNub $
-                  [sp | (sp, _, _) <- outputPaths]
-                    <> validDrvOuts
-                    <> legacyBareDrvs
-          prunedChain <- pruneChainToStorePaths store allValid chain
-          pure
-            PushPlan
-              { ppValidPaths = allValid,
-                ppInvalidPaths = invalidStorePaths <> invalidDrvOuts,
-                ppChain = prunedChain
-              }
+      pure (allValid, trInvalidStorePaths <> invalidDrvOuts, trimmedChain)
+    TraceSupported -> do
+      chain0 <-
+        resolveDrvRoots
+          store
+          ( [ExplicitDrvRoot drvBase sel | (drvBase, sel) <- trExplicitDrvs]
+              <> [BareDrvRoot drvBase | (_, drvBase) <- trBareDrvs]
+          )
+          [(resolvedFp, outBase) | (_, resolvedFp, outBase) <- trOutputPaths]
+      let chain = chain0 {rcWarnings = trWarnings <> trInvalidExplicitWarnings <> rcWarnings chain0}
+          legacyBareDrvs =
+            [ sp
+            | (sp, drvBase) <- trBareDrvs,
+              not (Set.member drvBase (rcCaDrvInputs chain))
+            ]
+          alreadyValidSet = Set.fromList [resolvedFp | (_, resolvedFp, _) <- trOutputPaths]
+          newDrvOutputPaths = [fp | fp <- rcOutputPaths chain, not (Set.member fp alreadyValidSet)]
+      (invalidDrvOuts, validDrvOuts) <- CNix.resolveStorePaths store newDrvOutputPaths
+      let allValid =
+            ordNub $
+              [sp | (sp, _, _) <- trOutputPaths]
+                <> validDrvOuts
+                <> legacyBareDrvs
+      prunedChain <- pruneChainToStorePaths store allValid chain
+      pure (allValid, trInvalidStorePaths <> invalidDrvOuts, prunedChain)
 
 -- | Restrict a 'ResolvedChain' to traces and dependency edges reachable from
 -- the store paths that passed local validation.
 pruneChainToStorePaths :: Store -> [StorePath] -> ResolvedChain -> IO ResolvedChain
 pruneChainToStorePaths _ [] chain = pure (pruneChainToOutputs Set.empty chain)
 pruneChainToStorePaths _ validPaths chain
-  | Map.null (rcTraces chain) && Map.null (rcDependencies chain) = pure chain
+  | not (resolvedChainHasWork chain) = pure chain
   | otherwise = do
       bases <-
         Set.fromList
@@ -303,7 +375,7 @@ resolveDrvRoots store explicitRoots outputInputs = do
           env =
             ResolveEnv
               { envStoreDir = storeDir,
-                envCaEnabled = caEnabled,
+                envCaSupport = if caEnabled then CaSupported else CaDisabled,
                 envReadDrv = \drvBase ->
                   loadDrvBytes drvBase >>= \case
                     Left err -> pure (Left err)
@@ -341,16 +413,36 @@ mergeExplicitRoots =
       MergedExplicit sel -> RootExplicitDrv drv sel
       MergedBare -> RootBareDrv drv
 
+-- | Typed result of checking whether a @.drv@ file is CA-relevant.
+data CaRelevance
+  = CaRelevant
+  | CaNotRelevant
+  | CaCannotInspect ResolveWarning
+  deriving stock (Eq, Show)
+
 -- | Check whether a @.drv@ file involves floating-CA outputs, deferred-IA
--- outputs, or dynamic inputs.
-isCaRelevantDrv :: Store -> FilePath -> IO Bool
-isCaRelevantDrv store fp =
+-- outputs, or dynamic inputs, preserving the reason inspection failed.
+classifyCaRelevantDrv :: Store -> FilePath -> IO CaRelevance
+classifyCaRelevantDrv store fp =
   case parseDerivationBasename (toS (takeFileName fp)) of
-    Nothing -> pure False
+    Nothing -> pure (CaCannotInspect (InvalidDerivationPath fp))
     Just drvBase ->
       CNix.readDerivationInfo store drvBase >>= \case
-        Left _ -> pure False
-        Right summary -> pure (isCaRelevantSummary summary)
+        Left err -> do
+          storeDir <- decodeUtf8With lenientDecode <$> Store.storeDir store
+          pure (CaCannotInspect (DerivationLoadFailed (StoreDrvRef storeDir drvBase) (CNix.msg err)))
+        Right summary ->
+          pure (if isCaRelevantSummary summary then CaRelevant else CaNotRelevant)
+
+-- | Backwards-compatible boolean view of 'classifyCaRelevantDrv'.
+isCaRelevantDrv :: Store -> FilePath -> IO Bool
+isCaRelevantDrv store fp = (== CaRelevant) <$> classifyCaRelevantDrv store fp
+
+data OutputDeriverLookup
+  = OutputDeriverFound DerivationBasename
+  | OutputDeriverSkipped
+  | OutputDeriverNone
+  | OutputDeriverWarn ResolveWarning
 
 resolveOutputDerivers ::
   Store ->
@@ -359,62 +451,80 @@ resolveOutputDerivers ::
   [(FilePath, Basename)] ->
   IO ([(DerivationBasename, Basename)], [ResolveWarning])
 resolveOutputDerivers store storeDir coveredAllDrvs outputPaths = do
-  results <- for outputPaths $ \(fp, outBase) ->
-    ( do
-        sp <- Store.parseStorePath store (encodeUtf8 (toS fp :: Text))
-        pi' <- Store.queryPathInfo store sp
-        mDeriver <- Store.validPathInfoDeriver store pi'
-        mCa <- CNix.validPathInfoCA pi'
-        case mDeriver of
-          Nothing ->
-            -- Only warn about a missing deriver when the output itself is CA;
-            -- plain source files and non-CA paths routinely lack a deriver.
-            pure (Nothing, if isJust mCa then Just (MissingLocalDeriver fp) else Nothing)
-          Just drvSp -> do
-            drvBaseBytes <- Store.getStorePathBaseName drvSp
-            let drvBaseText = decodeUtf8With lenientDecode drvBaseBytes
-                drvFp = toS (storeDir <> "/" <> drvBaseText)
-            case parseDerivationBasename drvBaseText of
-              Nothing -> pure (Nothing, Just (InvalidDerivationPath drvFp))
-              Just drvBase
-                | Set.member drvBase coveredAllDrvs -> pure (Nothing, Nothing)
-                | otherwise -> do
-                    exists <- CNix.derivationExistsInStore store drvBase
-                    if exists
-                      then pure (Just (drvBase, outBase), Nothing)
-                      else pure (Nothing, if isJust mCa then Just (AbsentLocalDeriver fp drvFp) else Nothing)
+  results <- for outputPaths $ \(fp, outBase) -> do
+    let outRef = StoreObjectRef storeDir outBase
+    lookupOne store storeDir coveredAllDrvs outRef fp outBase
+      `CNix.catchNixError` (pure . OutputDeriverWarn . OutputPathLoadFailed outRef . CNix.msg)
+  pure
+    ( [ (drvBase, outBase)
+      | ((_, outBase), OutputDeriverFound drvBase) <- zip outputPaths results
+      ],
+      [warning | OutputDeriverWarn warning <- results]
     )
-      `CNix.catchNixError` (\err -> pure (Nothing, Just (DerivationLoadFailed fp (CNix.msg err))))
-  pure (mapMaybe fst results, mapMaybe snd results)
+
+lookupOne ::
+  Store ->
+  Text ->
+  Set DerivationBasename ->
+  StoreObjectRef ->
+  FilePath ->
+  Basename ->
+  IO OutputDeriverLookup
+lookupOne store storeDir coveredAllDrvs outRef fp outBase = do
+  sp <- Store.parseStorePath store (encodeUtf8 (toS fp :: Text))
+  pi' <- Store.queryPathInfo store sp
+  mDeriver <- Store.validPathInfoDeriver store pi'
+  mCa <- CNix.validPathInfoCA pi'
+  case mDeriver of
+    Nothing ->
+      -- Only warn about a missing deriver when the output itself is CA;
+      -- plain source files and non-CA paths routinely lack a deriver.
+      pure $ case mCa of
+        Nothing -> OutputDeriverNone
+        Just _ -> OutputDeriverWarn (MissingLocalDeriver outRef)
+    Just drvSp -> do
+      drvBaseBytes <- Store.getStorePathBaseName drvSp
+      let drvBaseText = decodeUtf8With lenientDecode drvBaseBytes
+          drvFp = toS (storeDir <> "/" <> drvBaseText)
+      case parseDerivationBasename drvBaseText of
+        Nothing -> pure (OutputDeriverWarn (InvalidDerivationPath drvFp))
+        Just drvBase
+          | Set.member drvBase coveredAllDrvs -> pure OutputDeriverSkipped
+          | otherwise -> do
+              exists <- CNix.derivationExistsInStore store drvBase
+              if exists
+                then pure (OutputDeriverFound drvBase)
+                else pure $ case mCa of
+                  Nothing -> OutputDeriverNone
+                  Just _ -> OutputDeriverWarn (AbsentLocalDeriver outRef drvBase)
 
 collectResolvedInputDrvs :: Store -> Text -> [Basename] -> IO [ResolvedInputSrc]
 collectResolvedInputDrvs store storeDir inputSrcs =
   for inputSrcs $ \srcBase ->
     let fullSrc = storeDir <> "/" <> renderBasename srcBase
+        mk srcDeriver = ResolvedInputSrc srcBase srcDeriver
      in ( do
             sp <- Store.parseStorePath store (encodeUtf8 fullSrc)
             valid <- Store.isValidPath store sp
             if not valid
-              then pure (ResolvedInputSrc srcBase Nothing Nothing)
+              then pure (mk InputDeriverNone)
               else do
                 pi' <- Store.queryPathInfo store sp
                 mDeriver <- Store.validPathInfoDeriver store pi'
                 mCa <- CNix.validPathInfoCA pi'
                 case mDeriver of
-                  Nothing -> pure (ResolvedInputSrc srcBase Nothing Nothing)
+                  Nothing -> pure (mk InputDeriverNone)
                   Just drvSp -> do
                     drvBaseBytes <- Store.getStorePathBaseName drvSp
-                    case parseDerivationBasename (decodeUtf8With lenientDecode drvBaseBytes) of
-                      Nothing -> pure (ResolvedInputSrc srcBase Nothing Nothing)
+                    let drvBaseText = decodeUtf8With lenientDecode drvBaseBytes
+                    case parseDerivationBasename drvBaseText of
+                      Nothing -> pure (mk (InputDeriverLookupFailed ("invalid deriver path: " <> drvBaseText)))
                       Just drvBase -> do
                         exists <- CNix.derivationExistsInStore store drvBase
                         if exists
-                          then pure (ResolvedInputSrc srcBase (Just drvBase) Nothing)
-                          else
-                            pure $
-                              ResolvedInputSrc
-                                srcBase
-                                Nothing
-                                (if isJust mCa then Just drvBase else Nothing)
+                          then pure (mk (InputDeriverPresent drvBase))
+                          else pure $ case mCa of
+                            Nothing -> mk InputDeriverNone
+                            Just _ -> mk (InputDeriverAbsentCa drvBase)
         )
-          `CNix.catchNixError` const (pure (ResolvedInputSrc srcBase Nothing Nothing))
+          `CNix.catchNixError` (pure . mk . InputDeriverLookupFailed . CNix.msg)

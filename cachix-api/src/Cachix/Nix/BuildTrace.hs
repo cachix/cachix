@@ -9,6 +9,8 @@ module Cachix.Nix.BuildTrace
   ( BuildTrace (..),
     BuildTraceKey (..),
     BuildTraceValue (..),
+    buildTraceKeyDerivationBasename,
+    buildTraceValueOutputBasename,
     BuildTraceFile (..),
     buildTraceFingerprint,
   )
@@ -32,21 +34,35 @@ import Servant.API (FromHttpApiData (..), ToHttpApiData (..))
 
 -- | The output of a derivation that a build trace is about.
 data BuildTraceKey = BuildTraceKey
-  { drvPath :: DerivationBasename,
+  { -- | Legacy field name for compatibility with the JSON schema of Nix. This is a
+    -- derivation basename, not a full store path. Prefer
+    -- 'buildTraceKeyDerivationBasename' in new code.
+    drvPath :: DerivationBasename,
     outputName :: OutputName
   }
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData, FromJSON, ToJSON, Swagger.ToSchema, OpenApi.ToSchema)
 
+-- | The derivation basename of a build trace key, without the store directory.
+buildTraceKeyDerivationBasename :: BuildTraceKey -> DerivationBasename
+buildTraceKeyDerivationBasename = drvPath
+
 -- | The store path of the output, with signatures. This is the content of a
 -- @build-trace-v2\/\<drv\>\/\<output\>.doi@ file.
 data BuildTraceValue = BuildTraceValue
-  { outPath :: Basename,
+  { -- | Legacy field name for compatibility with the JSON schema of Nix. This is
+    -- the output basename, not a full store path. Prefer
+    -- 'buildTraceValueOutputBasename' in new code.
+    outPath :: Basename,
     -- | Signatures of the 'buildTraceFingerprint'.
     signatures :: [Signature]
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData, ToJSON, Swagger.ToSchema, OpenApi.ToSchema)
+
+-- | The output basename of a build trace value, without the store directory.
+buildTraceValueOutputBasename :: BuildTraceValue -> Basename
+buildTraceValueOutputBasename = outPath
 
 -- | Both fields are required, as in the @build-trace-entry-v3@ JSON schema of Nix.
 instance FromJSON BuildTraceValue where
@@ -83,8 +99,11 @@ instance OpenApi.ToParamSchema BuildTraceFile where
 -- without signatures and without a final newline.
 -- The validated types keep each string within ASCII characters that need no
 -- escapes, so the encoding matches Nix byte for byte.
-buildTraceFingerprint :: BuildTraceKey -> Basename -> ByteString
-buildTraceFingerprint (BuildTraceKey derivation output) out =
+buildTraceFingerprint :: BuildTrace -> ByteString
+buildTraceFingerprint buildTrace = buildTraceFingerprintParts (key buildTrace) (value buildTrace)
+
+buildTraceFingerprintParts :: BuildTraceKey -> BuildTraceValue -> ByteString
+buildTraceFingerprintParts (BuildTraceKey derivation output) (BuildTraceValue out _) =
   BSL.toStrict . Encoding.encodingToLazyByteString $
     Encoding.pairs $
       Encoding.pair "key" keyEncoding

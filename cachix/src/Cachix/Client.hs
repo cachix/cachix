@@ -116,7 +116,9 @@ initNixStore = do
   -- Enable ca-derivations when connecting to nix-daemon (or when already
   -- configured by the user), avoiding surprise SQLite schema migrations or
   -- read-only crashes on direct local stores of non-CA users.
-  Client.CNix.enableBuildTraceFeatureIfDaemon
+  Client.CNix.configureBuildTraceFeature >>= \case
+    Left err -> putErrText $ "Warning: could not configure build trace features: " <> err
+    Right _ -> pass
 
   -- darwin: restore the signal mask modified by Nix
   -- https://github.com/cachix/cachix/issues/501

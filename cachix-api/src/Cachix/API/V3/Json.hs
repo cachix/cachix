@@ -16,19 +16,23 @@ module Cachix.API.V3.Json
 where
 
 import Data.Aeson
-  ( FromJSON (..),
+  ( Encoding,
+    FromJSON (..),
     GFromJSON,
     GToJSON',
     Options (..),
     SumEncoding (..),
     ToJSON (..),
-    Value,
+    Value (..),
     Zero,
     camelTo2,
     defaultOptions,
     genericParseJSON,
+    genericToEncoding,
     genericToJSON,
+    withText,
   )
+import Data.Aeson.Types (parseMaybe)
 import Protolude
 
 -- | The options for most types.
@@ -69,8 +73,9 @@ openOptions = jsonOptions {sumEncoding = UntaggedValue}
 -- > deriving (ToJSON, FromJSON) via Wire Trace
 newtype Wire a = Wire a
 
-instance (Generic a, GToJSON' Value Zero (Rep a)) => ToJSON (Wire a) where
+instance (Generic a, GToJSON' Value Zero (Rep a), GToJSON' Encoding Zero (Rep a)) => ToJSON (Wire a) where
   toJSON (Wire found) = genericToJSON jsonOptions found
+  toEncoding (Wire found) = genericToEncoding jsonOptions found
 
 instance (Generic a, GFromJSON Zero (Rep a)) => FromJSON (Wire a) where
   parseJSON = fmap Wire . genericParseJSON jsonOptions
@@ -83,7 +88,11 @@ data Open a = Recognized a | Unrecognized Text
   deriving anyclass (NFData)
 
 instance (ToJSON a) => ToJSON (Open a) where
-  toJSON = genericToJSON openOptions
+  toJSON (Recognized found) = toJSON found
+  toJSON (Unrecognized name) = String name
+  toEncoding (Recognized found) = toEncoding found
+  toEncoding (Unrecognized name) = toEncoding name
 
 instance (FromJSON a) => FromJSON (Open a) where
-  parseJSON = genericParseJSON openOptions
+  parseJSON = withText "Open" $ \text ->
+    pure $ maybe (Unrecognized text) Recognized (parseMaybe parseJSON (String text))

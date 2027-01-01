@@ -19,9 +19,15 @@ module Cachix.Client.CNix
 
     -- * Path info, derivations & build traces
     validPathInfoCA,
+    BuildTraceFeatureStatus (..),
+    BuildTraceStoreKind (..),
+    BuildTraceFeatureDecision (..),
+    getBuildTraceFeatureStatus,
+    decideBuildTraceFeature,
+    resolveBuildTraceStoreKind,
+    configureBuildTraceFeature,
     isBuildTraceFeatureEnabled,
     enableBuildTraceFeature,
-    enableBuildTraceFeatureIfDaemon,
     preferDaemonStoreIfAvailable,
     derivationExistsInStore,
     readDerivationFile,
@@ -148,6 +154,20 @@ C.verbatim
 C.verbatim "typedef nix::ref<nix::Store> refStore;"
 
 C.verbatim "typedef nix::ref<const nix::ValidPathInfo> refValidPathInfo;"
+
+C.verbatim
+  "#ifndef CACHIX_SET_EXPERIMENTAL_FEATURES\n\
+  \#define CACHIX_SET_EXPERIMENTAL_FEATURES\n\
+  \static void cachix_set_experimental_features(bool enableCa, bool enableDynamic) {\n\
+  \  std::string features;\n\
+  \  if (enableCa) features = \"ca-derivations\";\n\
+  \  if (enableDynamic) {\n\
+  \    if (!features.empty()) features += \" \";\n\
+  \    features += \"dynamic-derivations\";\n\
+  \  }\n\
+  \  if (!features.empty()) nix::experimentalFeatureSettings.set(\"extra-experimental-features\", features);\n\
+  \}\n\
+  \#endif"
 
 C.verbatim
   "#ifndef _WIN32\n\
@@ -492,56 +512,122 @@ validPathInfoCA vpi = do
     then pure Nothing
     else Just . decodeUtf8With lenientDecode <$> unsafePackMallocCString cstr
 
+-- | Experimental feature flags relevant to build-trace queries.
+data BuildTraceFeatureStatus = BuildTraceFeatureStatus
+  { btfsCaDerivations :: !Bool,
+    btfsDynamicDerivations :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+data BuildTraceStoreKind
+  = BuildTraceLocalStore
+  | BuildTraceNonLocalStore
+  deriving stock (Eq, Show)
+
+data BuildTraceFeatureDecision
+  = LeaveBuildTraceFeaturesUnchanged
+  | EnableDynamicDerivationsOnly
+  | EnableBothBuildTraceFeatures
+  deriving stock (Eq, Show)
+
+-- | Query both feature flags through one FFI call.
+getBuildTraceFeatureStatus :: IO BuildTraceFeatureStatus
+getBuildTraceFeatureStatus = do
+  featureMask <-
+    [throwBlock| int {
+      int mask = 0;
+      if (nix::experimentalFeatureSettings.isEnabled(nix::Xp::CaDerivations)) mask |= 1;
+      if (nix::experimentalFeatureSettings.isEnabled(nix::Xp::DynamicDerivations)) mask |= 2;
+      return mask;
+    }|]
+  pure
+    BuildTraceFeatureStatus
+      { btfsCaDerivations = testBit featureMask 0,
+        btfsDynamicDerivations = testBit featureMask 1
+      }
+
+-- | Pure feature policy decision.
+--
+-- * If @ca-derivations@ is already enabled, also enable @dynamic-derivations@
+--   for in-process resolution, without inspecting the store further.
+-- * If @ca-derivations@ is disabled and the store is non-local (such as
+--   @nix-daemon@), enable both features in-process without touching a local
+--   SQLite schema.
+-- * If the store is a direct local store, leave Nix settings untouched so
+--   non-CA users do not trigger an exclusive store write lock, schema
+--   migration, or crash on read-only databases.
+decideBuildTraceFeature :: BuildTraceFeatureStatus -> Maybe BuildTraceStoreKind -> BuildTraceFeatureDecision
+decideBuildTraceFeature status mStoreKind
+  | btfsCaDerivations status =
+      if btfsDynamicDerivations status
+        then LeaveBuildTraceFeaturesUnchanged
+        else EnableDynamicDerivationsOnly
+  | otherwise = case mStoreKind of
+      Just BuildTraceNonLocalStore -> EnableBothBuildTraceFeatures
+      _ -> LeaveBuildTraceFeaturesUnchanged
+
+applyBuildTraceFeatureDecision :: BuildTraceFeatureDecision -> IO ()
+applyBuildTraceFeatureDecision = \case
+  LeaveBuildTraceFeaturesUnchanged -> pass
+  EnableDynamicDerivationsOnly ->
+    [throwBlock| void {
+      cachix_set_experimental_features(false, true);
+    }|]
+  EnableBothBuildTraceFeatures ->
+    [throwBlock| void {
+      cachix_set_experimental_features(true, true);
+    }|]
+
 -- | Check whether Nix's @ca-derivations@ experimental feature is currently
 -- enabled in this process.
 isBuildTraceFeatureEnabled :: IO Bool
-isBuildTraceFeatureEnabled = do
-  enabled <-
-    [throwBlock| int {
-      return nix::experimentalFeatureSettings.isEnabled(nix::Xp::CaDerivations) ? 1 : 0;
-    }|]
-  pure (enabled /= 0)
+isBuildTraceFeatureEnabled = btfsCaDerivations <$> getBuildTraceFeatureStatus
 
 -- | Unconditionally enable Nix's @ca-derivations@ and @dynamic-derivations@
 -- experimental features in the current process before opening a 'Store'.
 --
 -- Use this in tests or when opening a store known to support CA derivations.
--- For normal CLI startup, prefer 'enableBuildTraceFeatureIfDaemon' so direct
--- local stores of non-CA users do not run surprise SQLite migrations or fail
--- in read-only mode.
+-- For normal CLI startup, prefer 'configureBuildTraceFeature'.
 enableBuildTraceFeature :: IO ()
-enableBuildTraceFeature =
-  [throwBlock| void {
-    nix::experimentalFeatureSettings.set("extra-experimental-features", "ca-derivations dynamic-derivations");
-  }|]
+enableBuildTraceFeature = applyBuildTraceFeatureDecision EnableBothBuildTraceFeatures
 
--- | Enable @ca-derivations@ and @dynamic-derivations@ only when it is safe to
--- do so without modifying a local SQLite database:
+formatNixError :: NixError -> Text
+formatNixError (NixError mtyp message) =
+  maybe "" (<> ": ") mtyp <> message
+
+-- | Resolve whether the configured store is local, exposing any Nix error
+-- instead of silently swallowing store-resolution failures.
+resolveBuildTraceStoreKind :: IO (Either Text BuildTraceStoreKind)
+resolveBuildTraceStoreKind =
+  ( do
+      isLocal <-
+        [throwBlock| int {
+          auto cfg = nix::resolveStoreConfig(nix::StoreReference{nix::settings.storeUri.get()});
+          return dynamic_cast<const nix::LocalStoreConfig *>(&*cfg) == nullptr ? 0 : 1;
+        }|]
+      pure $
+        Right $
+          if isLocal /= 0
+            then BuildTraceLocalStore
+            else BuildTraceNonLocalStore
+  )
+    `catchNixError` (pure . Left . formatNixError)
+
+-- | Single entry point for build-trace feature setup during CLI startup.
 --
--- * If @ca-derivations@ is already enabled (via @nix.conf@ or @NIX_CONFIG@),
---   also enables @dynamic-derivations@ for in-process resolution.
--- * If the configured store resolves to a non-@LocalStore@ (such as
---   @nix-daemon@), enables both features in-process so daemon queries work
---   without touching any local SQLite schema.
--- * If the configured store is a direct @LocalStore@ without @ca-derivations@
---   configured, leaves Nix settings untouched so non-CA users do not trigger
---   an exclusive store write lock / schema migration or crash on read-only DBs.
-enableBuildTraceFeatureIfDaemon :: IO ()
-enableBuildTraceFeatureIfDaemon =
-  [throwBlock| void {
-    if (nix::experimentalFeatureSettings.isEnabled(nix::Xp::CaDerivations)) {
-      nix::experimentalFeatureSettings.set("extra-experimental-features", "dynamic-derivations");
-      return;
-    }
-    try {
-      auto cfg = nix::resolveStoreConfig(nix::StoreReference{nix::settings.storeUri.get()});
-      if (dynamic_cast<const nix::LocalStoreConfig *>(&*cfg) == nullptr) {
-        nix::experimentalFeatureSettings.set("extra-experimental-features", "ca-derivations dynamic-derivations");
-      }
-    } catch (...) {
-      // Leave Nix settings untouched if store URI cannot be pre-resolved.
-    }
-  }|]
+-- Returns @Left@ when store resolution fails, without changing feature settings.
+configureBuildTraceFeature :: IO (Either Text BuildTraceFeatureDecision)
+configureBuildTraceFeature = do
+  status <- getBuildTraceFeatureStatus
+  storeResolution <-
+    if btfsCaDerivations status
+      then pure (Right Nothing)
+      else fmap Just <$> resolveBuildTraceStoreKind
+  case fmap (decideBuildTraceFeature status) storeResolution of
+    Left err -> pure (Left err)
+    Right decision -> do
+      applyBuildTraceFeatureDecision decision
+      pure (Right decision)
 
 -- | Prefer connecting to @nix-daemon@ over opening a @LocalStore@ directly when
 -- running as root with @store = auto@ and the daemon socket is accepting

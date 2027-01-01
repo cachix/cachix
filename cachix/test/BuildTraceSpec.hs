@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE TemplateHaskell #-}
 
@@ -12,33 +13,50 @@ import Cachix.API.V3.BuildTraces
     TraceKey (..),
     TraceSignature (..),
     TraceValue (..),
+    dependencyTargetKeys,
     maxSignaturesPerBuildTrace,
   )
 import Cachix.API.V3.BuildTraces.Codes (BuildTraceError (..))
 import Cachix.API.V3.Codes (OrUnknown (..), RawError (..))
 import Cachix.Client.BuildTrace
-  ( DrvOutputKind (..),
+  ( CaRelevance (..),
+    CaSupport (..),
+    DrvOutputKind (..),
     DrvOutputSelection (..),
+    DrvResolution (..),
     DrvSummary (..),
     GraphRoot (..),
     InputRef (..),
     PublishOutcomeReport (..),
+    PushArg (..),
     PushPlan (..),
+    PushSpec (..),
     PushTarget (..),
     ResolveEnv (..),
     ResolveWarning (..),
     ResolvedChain (..),
+    ResolvedInputDeriver (..),
     ResolvedInputSrc (..),
     ResolvedPushTarget (..),
+    RootWitness (..),
+    StoreDrvRef (..),
+    StoreObjectRef (..),
     buildInputTree,
+    classifyCaRelevantDrv,
+    classifyDrv,
     emptyResolvedChain,
     encodeInputRef,
     parseInputRef,
+    parsePushArg,
     parsePushTarget,
     planPublishBatches,
     planPushTargets,
     pruneChainToOutputs,
     publishResolvedChain,
+    rcCaDrvInputs,
+    rcOutputPaths,
+    renderResolveWarning,
+    renderResolvedPushSpec,
     renderResolvedPushTarget,
     resolveChain,
     resolveGraphM,
@@ -372,6 +390,36 @@ spec = describe "Cachix.Client.BuildTrace" $ do
       parsePushTarget "/tmp/dir^1/00000000000000000000000000000001-app.drv"
         `shouldBe` Right (TargetBareDrv "/tmp/dir^1/00000000000000000000000000000001-app.drv")
 
+    it "threads typed PushArg and PushSpec values across the parse/render boundary" $ do
+      let drv = "/nix/store/00000000000000000000000000000001-app.drv"
+          arg = PushArg (drv <> "^out")
+          rendered = renderResolvedPushSpec (ResolvedDrvOutputs drv (mustDrv "00000000000000000000000000000001-app.drv") SelectAllOutputs)
+      parsePushArg arg `shouldBe` parsePushTarget (unPushArg arg)
+      rendered `shouldBe` PushSpec (drv <> "^*")
+      renderResolvedPushTarget (ResolvedDrvOutputs drv (mustDrv "00000000000000000000000000000001-app.drv") SelectAllOutputs)
+        `shouldBe` unPushSpec rendered
+
+  describe "classifyDrv" $ do
+    it "classifies impure, needs-inputs, leaf, and static derivations" $ do
+      let outName = mustOut "out"
+          drvDep = mustDrv "00000000000000000000000000000002-dep.drv"
+          outInput = mustBase "22222222222222222222222222222222-input"
+          withInput summary =
+            summary {dsInputDrvs = buildInputTree [InputRef drvDep [] outName]}
+          staticDrv = DrvSummary (Map.singleton outName (OutInputAddressed outInput)) Map.empty Set.empty
+      classifyDrv (DrvSummary (Map.singleton outName OutImpure) Map.empty Set.empty)
+        `shouldBe` DrvResolutionImpure
+      classifyDrv (withInput (floatingSummary [outName] []))
+        `shouldBe` DrvResolutionNeedsInputs
+      classifyDrv (withInput staticDrv)
+        `shouldBe` DrvResolutionStatic
+      classifyDrv (floatingSummary [outName] [])
+        `shouldBe` DrvResolutionLeafFloating
+      classifyDrv (DrvSummary (Map.singleton outName OutDeferred) Map.empty Set.empty)
+        `shouldBe` DrvResolutionLeafDeferred
+      classifyDrv staticDrv
+        `shouldBe` DrvResolutionLeafStatic
+
   describe "CNix payload decoders" $ do
     it "parses valid outPath and signatures, and rejects malformed payloads" $ do
       let sigB64 = decodeUtf8With lenientDecode (B64.encode (BS.replicate 64 1))
@@ -446,7 +494,7 @@ spec = describe "Cachix.Client.BuildTrace" $ do
               ["/nix/store/" <> toS (renderDerivationBasename drvC)]
       rcWarnings chain `shouldBe` []
       Map.keysSet (rcTraces chain) `shouldBe` Set.fromList [keyA, keyB, keyC]
-      rcRootKeys chain `shouldBe` [keyC]
+      rcRootKeys chain `shouldBe` Set.singleton keyC
       rcOutputPaths chain `shouldBe` ["/nix/store/" <> toS (renderBasename outC)]
       Map.lookup (SourceTrace resC outName) (rcDependencies chain) `shouldBe` Just (Set.singleton keyB)
       Map.lookup (SourceTrace resB outName) (rcDependencies chain) `shouldBe` Just (Set.singleton keyA)
@@ -646,7 +694,7 @@ spec = describe "Cachix.Client.BuildTrace" $ do
               traces
               ["/nix/store/" <> toS (renderDerivationBasename drvApp)]
       rcWarnings chain `shouldBe` []
-      rcRootKeys chain `shouldBe` []
+      rcRootKeys chain `shouldBe` Set.empty
       rcTraces chain `shouldBe` Map.empty
 
     it "prunes traces and output dependencies for unvalidated root outputs while retaining build-time deps of valid outputs" $ do
@@ -675,17 +723,24 @@ spec = describe "Cachix.Client.BuildTrace" $ do
                       (SourceTrace drvBad outName, Set.singleton tkDep),
                       (SourceOutput outDeferredBad, Set.singleton tkDep)
                     ],
-                rcOutputPaths =
-                  [ "/nix/store/" <> toS (renderBasename outGood),
-                    "/nix/store/" <> toS (renderBasename outBad)
-                  ],
-                rcCaDrvInputs = Set.empty,
-                rcRootKeys = [tkGood, tkBad],
+                rcOutputs =
+                  Set.fromList
+                    [ StoreObjectRef "/nix/store" outGood,
+                      StoreObjectRef "/nix/store" outBad
+                    ],
+                rcRootWitnesses =
+                  Map.fromList
+                    [ (drvGood, RootWitness (Set.singleton tkGood) Set.empty),
+                      (drvBad, RootWitness (Set.singleton tkBad) Set.empty)
+                    ],
+                rcRootKeys = Set.fromList [tkGood, tkBad],
                 rcWarnings = []
               }
           pruned = pruneChainToOutputs (Set.singleton outGood) chain
+      rcCaDrvInputs chain `shouldBe` Set.fromList [drvGood, drvBad]
+      rcCaDrvInputs pruned `shouldBe` Set.singleton drvGood
       Map.keysSet (rcTraces pruned) `shouldBe` Set.fromList [tkDep, tkGood]
-      rcRootKeys pruned `shouldBe` [tkGood]
+      rcRootKeys pruned `shouldBe` Set.singleton tkGood
       rcOutputPaths pruned `shouldBe` ["/nix/store/" <> toS (renderBasename outGood)]
       rcDependencies pruned `shouldBe` Map.singleton (SourceTrace drvGood outName) (Set.singleton tkDep)
 
@@ -778,21 +833,24 @@ spec = describe "Cachix.Client.BuildTrace" $ do
                 (TraceKey drvDep devName, mkTrace drvDep devName devDep),
                 (TraceKey drvParent outName, mkTrace drvParent outName outParent)
               ]
+          outFailed = mustBase "9999999999999999999999999999999f-failed-out"
+          drvs' = Map.insert drvParent (DrvSummary {dsOutputs = Map.singleton outName OutCAFloating, dsInputDrvs = Map.empty, dsInputSrcs = Set.fromList [outDep, outAbsent, outFailed]}) drvs
           chain =
             runIdentity $
               resolveGraphM
                 ResolveEnv
                   { envStoreDir = "/nix/store",
-                    envCaEnabled = True,
-                    envReadDrv = Identity . lookupSummary drvs,
+                    envCaSupport = CaSupported,
+                    envReadDrv = Identity . lookupSummary drvs',
                     envResolveDrv = \_ _ -> Identity (Right Nothing),
                     envLookupTrace = \(BuildTraceKey d o) -> Identity (Right (value <$> Map.lookup (TraceKey d o) traces)),
                     envLookupResolvedInputDrvs = \d _ ->
                       Identity $
                         if d == drvParent
                           then
-                            [ ResolvedInputSrc outDep (Just drvDep) Nothing,
-                              ResolvedInputSrc outAbsent Nothing (Just drvAbsent)
+                            [ ResolvedInputSrc outDep (InputDeriverPresent drvDep),
+                              ResolvedInputSrc outAbsent (InputDeriverAbsentCa drvAbsent),
+                              ResolvedInputSrc outFailed (InputDeriverLookupFailed "boom")
                             ]
                           else []
                   }
@@ -802,9 +860,11 @@ spec = describe "Cachix.Client.BuildTrace" $ do
       Map.lookup (SourceTrace drvParent outName) (rcDependencies chain)
         `shouldBe` Just (Set.singleton (TraceKey drvDep outName))
       rcWarnings chain
-        `shouldBe` [AbsentLocalDeriver "/nix/store/9999999999999999999999999999999b-absent-out" "/nix/store/0000000000000000000000000000009b-absent.drv"]
+        `shouldBe` [ AbsentLocalDeriver (StoreObjectRef "/nix/store" outAbsent) drvAbsent,
+                     LocalDeriverLookupFailed (StoreObjectRef "/nix/store" outFailed) "boom"
+                   ]
 
-    it "emits CaFeatureDisabled once when envCaEnabled is False for CA drvs, and stays silent for classic IA" $ do
+    it "emits CaFeatureDisabled once when envCaSupport is CaDisabled for CA drvs, and stays silent for classic IA" $ do
       let outName = mustOut "out"
           drvClassic = mustDrv "000000000000000000000000000000aa-classic.drv"
           drvCa = mustDrv "000000000000000000000000000000ab-ca.drv"
@@ -819,7 +879,7 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           mkEnv =
             ResolveEnv
               { envStoreDir = "/nix/store",
-                envCaEnabled = False,
+                envCaSupport = CaDisabled,
                 envReadDrv = Identity . lookupSummary drvs,
                 envResolveDrv = \_ _ -> Identity (Right Nothing),
                 envLookupTrace = \_ -> Identity (Left "should not query trace when ca-derivations disabled"),
@@ -829,7 +889,10 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           caChain = runIdentity $ resolveGraphM mkEnv ["/nix/store/" <> toS (renderDerivationBasename drvCa)]
       rcWarnings classicChain `shouldBe` []
       rcTraces classicChain `shouldBe` Map.empty
-      rcWarnings caChain `shouldBe` [CaFeatureDisabled "/nix/store/000000000000000000000000000000ab-ca.drv"]
+      let caDrvRef = StoreDrvRef "/nix/store" drvCa
+      rcWarnings caChain `shouldBe` [CaFeatureDisabled caDrvRef]
+      renderResolveWarning (CaFeatureDisabled caDrvRef)
+        `shouldSatisfy` T.isInfixOf "extra-experimental-features = ca-derivations dynamic-derivations"
       rcTraces caChain `shouldBe` Map.empty
 
     it "warns on unknown output names in explicit NamedOutputs requests" $ do
@@ -842,18 +905,58 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           env =
             ResolveEnv
               { envStoreDir = "/nix/store",
-                envCaEnabled = True,
+                envCaSupport = CaSupported,
                 envReadDrv = Identity . lookupSummary drvs,
                 envResolveDrv = \_ _ -> Identity (Right Nothing),
                 envLookupTrace = \(BuildTraceKey d o) -> Identity (Right (value <$> Map.lookup (TraceKey d o) traces)),
                 envLookupResolvedInputDrvs = \_ _ -> Identity []
               }
-          drvFp = "/nix/store/" <> toS (renderDerivationBasename drvA)
           chain = runIdentity $ resolveGraphWithRootsM env [RootExplicitDrv drvA (SelectNamedOutputs (missingOut :| [outName]))]
       rcOutputPaths chain `shouldBe` ["/nix/store/" <> toS (renderBasename outA)]
-      rcWarnings chain `shouldBe` [UnknownDerivationOutput drvFp missingOut]
+      rcWarnings chain `shouldBe` [UnknownDerivationOutput (StoreDrvRef "/nix/store" drvA) missingOut]
+
+    it "memoizes trace lookup failures and emits one warning per failed trace query" $ do
+      let outName = mustOut "out"
+          drvA = mustDrv "000000000000000000000000000000ad-fail.drv"
+          summary = floatingSummary [outName] []
+          env =
+            ResolveEnv
+              { envStoreDir = "/nix/store",
+                envCaSupport = CaSupported,
+                envReadDrv = \d -> Identity (if d == drvA then Right summary else Left "unexpected derivation"),
+                envResolveDrv = \_ _ -> Identity (Right Nothing),
+                envLookupTrace = \_ -> Identity (Left "query failed"),
+                envLookupResolvedInputDrvs = \_ _ -> Identity []
+              }
+          root = RootExplicitDrv drvA (SelectNamedOutputs (outName :| []))
+          chain = runIdentity $ resolveGraphWithRootsM env [root, root]
+          queryWarnings =
+            [ ()
+            | BuildTraceQueryFailed (BuildTraceKey d o) "query failed" <- rcWarnings chain,
+              d == drvA,
+              o == outName
+            ]
+          unrealizedWarnings =
+            [ ()
+            | DerivationOutputUnrealized (StoreDrvRef "/nix/store" d) o <- rcWarnings chain,
+              d == drvA,
+              o == outName
+            ]
+      length queryWarnings `shouldBe` 1
+      length unrealizedWarnings `shouldBe` 2
+      rcTraces chain `shouldBe` Map.empty
 
   describe "real libnixstore integration (chroot local?root store)" $ do
+    it "reports typed CA relevance inspection failures" $
+      withTempChrootStore $ \store -> do
+        classifyCaRelevantDrv store "/tmp/not-a-drv"
+          `shouldReturn` CaCannotInspect (InvalidDerivationPath "/tmp/not-a-drv")
+        let missingDrv = mustDrv "0000000000000000000000000000009c-missing.drv"
+            missingPath = "/nix/store/" <> toS (renderDerivationBasename missingDrv)
+        classifyCaRelevantDrv store missingPath >>= \case
+          CaCannotInspect (DerivationLoadFailed (StoreDrvRef _ drv) _) -> drv `shouldBe` missingDrv
+          other -> expectationFailure ("expected DerivationLoadFailed, got " <> show other)
+
     it "round-trips a registered build trace and signatures through Nix libstore" $
       withTempChrootStore $ \store -> do
         let drvBase = mustDrv "0000000000000000000000000000009a-ca-hello.drv"
@@ -1113,10 +1216,10 @@ spec = describe "Cachix.Client.BuildTrace" $ do
           tkGood = TraceKey drvGood outName
           outRoot = mustBase "11111111111111111111111111111111-root"
           deps =
-            [ DependencyEntry (SourceTrace drvBad outName) (DependencyTargets (Just [tkGood])),
-              DependencyEntry (SourceTrace drvKeyConflict outName) (DependencyTargets (Just [tkGood])),
-              DependencyEntry (SourceTrace drvParent outName) (DependencyTargets (Just [tkBad, tkKeyConflict, tkGood])),
-              DependencyEntry (SourceOutput outRoot) (DependencyTargets (Just [tkBad, tkKeyConflict, tkGood]))
+            [ DependencyEntry (SourceTrace drvBad outName) (DependencyTargets [tkGood]),
+              DependencyEntry (SourceTrace drvKeyConflict outName) (DependencyTargets [tkGood]),
+              DependencyEntry (SourceTrace drvParent outName) (DependencyTargets [tkBad, tkKeyConflict, tkGood]),
+              DependencyEntry (SourceOutput outRoot) (DependencyTargets [tkBad, tkKeyConflict, tkGood])
             ]
           (pruned, warns) =
             pruneDependenciesForUnstoredTraces
@@ -1124,8 +1227,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
               (Set.singleton tkBad)
               deps
       pruned
-        `shouldBe` [ DependencyEntry (SourceTrace drvParent outName) (DependencyTargets (Just [tkKeyConflict, tkGood])),
-                     DependencyEntry (SourceOutput outRoot) (DependencyTargets (Just [tkKeyConflict, tkGood]))
+        `shouldBe` [ DependencyEntry (SourceTrace drvParent outName) (DependencyTargets [tkKeyConflict, tkGood]),
+                     DependencyEntry (SourceOutput outRoot) (DependencyTargets [tkKeyConflict, tkGood])
                    ]
       warns `shouldSatisfy` (not . null)
 
@@ -1136,8 +1239,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
             [ TraceKey (mustDrv (T.justifyRight 32 '0' (T.pack (show i)) <> "-dep.drv")) outName
             | i <- [1 .. 5 :: Int]
             ]
-          chunks = splitDependencies 2 [DependencyEntry parent (DependencyTargets (Just deps))]
-      map (sum . map (\DependencyEntry {dependsOn = DependencyTargets {traces = ts}} -> length (fromMaybe [] ts))) chunks
+          chunks = splitDependencies 2 [DependencyEntry parent (DependencyTargets deps)]
+      map (sum . map (\DependencyEntry {dependsOn = ts} -> length (dependencyTargetKeys ts))) chunks
         `shouldBe` [2, 2, 1]
 
     it "orders trace batches before dependency batches when splitting across multiple requests" $ do
@@ -1147,8 +1250,8 @@ spec = describe "Cachix.Client.BuildTrace" $ do
                 out = mustBase (T.justifyRight 32 '1' (T.pack (show i)) <> "-t")
              in Trace (TraceKey drv outName) (TraceValue out [])
           traces = map mkT [1 .. 300 :: Int]
-          dep = DependencyEntry (SourceTrace (mustDrv "00000000000000000000000000000002-t.drv") outName) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]))
-          outDep = DependencyEntry (SourceOutput (mustBase "11111111111111111111111111111111-root")) (DependencyTargets (Just [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName]))
+          dep = DependencyEntry (SourceTrace (mustDrv "00000000000000000000000000000002-t.drv") outName) (DependencyTargets [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName])
+          outDep = DependencyEntry (SourceOutput (mustBase "11111111111111111111111111111111-root")) (DependencyTargets [TraceKey (mustDrv "00000000000000000000000000000001-t.drv") outName])
           planned = planPublishBatches traces [dep, outDep]
       length planned `shouldBe` 3
       case planned of

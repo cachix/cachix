@@ -2,7 +2,9 @@ module ProgressSpec (spec) where
 
 import Cachix.Client qualified as Client
 import Cachix.Client.Progress qualified as Progress
+import Cachix.Client.WatchStore (LockFileTarget (..), parseLockFileTarget)
 import Cachix.Deploy.Agent qualified as Agent
+import Cachix.Nix.StorePath (parseDerivationBasename, parseOutputName)
 import Control.Concurrent.Async (mapConcurrently_)
 import Protolude
 import System.Mem (performMajorGC)
@@ -31,6 +33,27 @@ spec = do
                 )
                 paths
       result `shouldBe` Just ()
+
+  describe "watch store lock path parsing" $ do
+    let drvBasename = "00000000000000000000000000000000-pkg.drv"
+        dottedDrvBasename = "00000000000000000000000000000000-pkg.drv.bar.drv"
+        outputBasename = "00000000000000000000000000000000-pkg"
+        outputName = fromMaybe (panic "invalid output name") (parseOutputName "out")
+        parseDrv name = fromMaybe (panic "invalid derivation basename") (parseDerivationBasename (toS name :: Text))
+    it "parses .drv.lock paths" $
+      parseLockFileTarget ("/nix/store/" <> drvBasename <> ".lock")
+        `shouldBe` Just (LockFileDrv ("/nix/store/" <> drvBasename))
+    it "parses floating-CA .drv.<output>.lock paths" $
+      parseLockFileTarget ("/nix/store/" <> drvBasename <> ".out.lock")
+        `shouldBe` Just (LockFileCaOutput (parseDrv drvBasename) outputName)
+    it "parses floating-CA paths whose derivation name contains .drv." $
+      parseLockFileTarget ("/nix/store/" <> dottedDrvBasename <> ".out.lock")
+        `shouldBe` Just (LockFileCaOutput (parseDrv dottedDrvBasename) outputName)
+    it "parses output lock paths" $
+      parseLockFileTarget ("/nix/store/" <> outputBasename <> ".lock")
+        `shouldBe` Just (LockFileOutput ("/nix/store/" <> outputBasename))
+    it "rejects paths without a .lock suffix" $
+      parseLockFileTarget ("/nix/store/" <> drvBasename) `shouldBe` Nothing
 
   describe "signal handler weak thread references" $ do
     it "does not suppress deadlock detection in Cachix.Client.installSignalHandlers" $

@@ -2,6 +2,9 @@ module Cachix.Client.WatchStore
   ( startWorkers,
     startWorkersWithTraces,
     parseCaLockPath,
+    LockFileTarget (..),
+    parseLockFileTarget,
+    chainHasTraceWork,
   )
 where
 
@@ -12,11 +15,10 @@ import Cachix.Client.PushQueue qualified as PushQueue
 import Cachix.Nix.BuildTrace (BuildTraceKey (..), BuildTraceValue (..))
 import Cachix.Nix.StorePath (DerivationBasename, OutputName, parseDerivationBasename, parseOutputName, renderBasename)
 import Control.Concurrent.Async qualified as Async
-import Control.Concurrent.STM (modifyTVar', newTVarIO, readTVar)
+import Control.Concurrent.STM (TVar, modifyTVar', newTVarIO, readTVar, readTVarIO, swapTVar)
 import Control.Concurrent.STM.TBMQueue qualified as TBMQueue
 import Control.Concurrent.STM.TBQueue qualified as TBQueue
 import Control.Exception.Safe (catchAny)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -39,7 +41,40 @@ observedDrvTTL = 600
 data ObservedDrvState
   = DrvUnchecked
   | DrvCaRelevant
+  | DrvNotCaRelevant
   deriving stock (Eq, Show)
+
+-- | An observed derivation with its observation time and classification.
+data ObservedDrv = ObservedDrv
+  { odObservedAt :: !UTCTime,
+    odState :: !ObservedDrvState
+  }
+  deriving stock (Eq, Show)
+
+-- | Visibly owned shared state for observed derivations.
+newtype ObservedDrvTracker = ObservedDrvTracker (TVar (Map FilePath ObservedDrv))
+
+newObservedDrvTracker :: IO ObservedDrvTracker
+newObservedDrvTracker = ObservedDrvTracker <$> newTVarIO Map.empty
+
+observeDrv :: ObservedDrvTracker -> FilePath -> UTCTime -> IO ()
+observeDrv (ObservedDrvTracker tracker) drvPath observedAt =
+  atomically $ modifyTVar' tracker (Map.insert drvPath (ObservedDrv observedAt DrvUnchecked))
+
+takeObservedDrvs :: ObservedDrvTracker -> IO (Map FilePath ObservedDrv)
+takeObservedDrvs (ObservedDrvTracker tracker) = atomically $ swapTVar tracker Map.empty
+
+classifyObservedDrv :: Store -> FilePath -> ObservedDrv -> IO ObservedDrv
+classifyObservedDrv store drvPath observed =
+  case odState observed of
+    DrvUnchecked -> do
+      isCa <- BuildTrace.isCaRelevantDrv store drvPath
+      pure observed {odState = if isCa then DrvCaRelevant else DrvNotCaRelevant}
+    _ -> pure observed
+
+-- | Whether a resolved chain has trace data worth publishing.
+chainHasTraceWork :: BuildTrace.ResolvedChain -> Bool
+chainHasTraceWork = BuildTrace.resolvedChainHasWork
 
 startWorkers :: Store -> Int -> PushParams IO () -> IO ()
 startWorkers store numWorkers pushParams =
@@ -54,17 +89,17 @@ startWorkersWithTraces :: Store -> Int -> PushParams IO () -> (BuildTrace.Resolv
 startWorkersWithTraces store numWorkers pushParams onTraceChain = do
   void Systemd.notifyReady
   traceQueue <- TBMQueue.newTBMQueueIO 100_000
-  observedDrvsRef <- newIORef (Map.empty :: Map FilePath (UTCTime, ObservedDrvState))
+  observedDrvTracker <- newObservedDrvTracker
   let onPathReady sp = do
         fpBytes <- Store.storePathToPath store sp
         let fp = toS (decodeUtf8With lenientDecode fpBytes :: Text)
         atomically $ TBMQueue.writeTBMQueue traceQueue fp
-  Async.withAsync (traceWorker store numWorkers pushParams traceQueue observedDrvsRef onTraceChain) $ \workerAsync ->
+  Async.withAsync (traceWorker store numWorkers pushParams traceQueue observedDrvTracker onTraceChain) $ \workerAsync ->
     withManager
       ( \mgr ->
           PushQueue.startWorkersWithCallback
             numWorkers
-            (producer store mgr observedDrvsRef)
+            (producer store mgr observedDrvTracker)
             pushParams
             onPathReady
       )
@@ -77,17 +112,17 @@ traceWorker ::
   Int ->
   PushParams IO () ->
   TBMQueue.TBMQueue FilePath ->
-  IORef (Map FilePath (UTCTime, ObservedDrvState)) ->
+  ObservedDrvTracker ->
   (BuildTrace.ResolvedChain -> IO ()) ->
   IO ()
-traceWorker store numWorkers pushParams queue observedDrvsRef onTraceChain = loop
+traceWorker store numWorkers pushParams queue observedDrvTracker onTraceChain = loop
   where
     loop =
       atomically (TBMQueue.readTBMQueue queue) >>= \case
         Nothing -> do
           -- Flush any remaining observed CA-relevant .drv paths on shutdown,
           -- uploading any missing realized NAR outputs before publishing traces.
-          pending <- atomicModifyIORef' observedDrvsRef (\m -> (Map.empty, Map.toAscList m))
+          pending <- takeObservedDrvs observedDrvTracker
           caDrvs <- filterPendingCa store pending
           unless (null caDrvs) $
             ( do
@@ -104,7 +139,7 @@ traceWorker store numWorkers pushParams queue observedDrvsRef onTraceChain = loo
           more <- atomically (drainAvailable queue [])
           ( do
               outputChain <- BuildTrace.resolveChain store (ordNub (firstPath : more))
-              drvChain <- collectReadyObservedDrvs store observedDrvsRef
+              drvChain <- collectReadyObservedDrvs store observedDrvTracker
               dispatchIfNonEmpty (BuildTrace.combineResolvedChains [outputChain, drvChain])
             )
             `catchAny` \err ->
@@ -112,16 +147,14 @@ traceWorker store numWorkers pushParams queue observedDrvsRef onTraceChain = loo
           loop
 
     dispatchIfNonEmpty chain =
-      unless (Map.null (BuildTrace.rcTraces chain) && Map.null (BuildTrace.rcDependencies chain) && null (BuildTrace.rcWarnings chain)) $
+      unless (not (chainHasTraceWork chain) && null (BuildTrace.rcWarnings chain)) $
         onTraceChain chain
 
     filterPendingCa s entries =
       fmap catMaybes $
-        for entries $ \(fp, (_, st)) -> case st of
-          DrvCaRelevant -> pure (Just fp)
-          DrvUnchecked -> do
-            isCa <- BuildTrace.isCaRelevantDrv s fp
-            pure (if isCa then Just fp else Nothing)
+        for (Map.toAscList entries) $ \(fp, entry) -> do
+          classified <- classifyObservedDrv s fp entry
+          pure $ if odState classified == DrvCaRelevant then Just fp else Nothing
 
     drainAvailable q acc =
       TBMQueue.tryReadTBMQueue q >>= \case
@@ -134,22 +167,17 @@ traceWorker store numWorkers pushParams queue observedDrvsRef onTraceChain = loo
 -- * Evicts entries older than 'observedDrvTTL'.
 -- * Checks 'isCaRelevantDrv' at most once per @.drv@ and drops non-CA entries immediately.
 -- * Removes realized CA derivations from the map and returns their resolved chain directly.
-collectReadyObservedDrvs :: Store -> IORef (Map FilePath (UTCTime, ObservedDrvState)) -> IO BuildTrace.ResolvedChain
-collectReadyObservedDrvs store observedDrvsRef = do
+collectReadyObservedDrvs :: Store -> ObservedDrvTracker -> IO BuildTrace.ResolvedChain
+collectReadyObservedDrvs store (ObservedDrvTracker tracker) = do
   now <- getCurrentTime
-  snapshot <- readIORef observedDrvsRef
+  snapshot <- readTVarIO tracker
   if Map.null snapshot
     then pure BuildTrace.emptyResolvedChain
     else do
-      let (expired, fresh) = Map.partition (\(ts, _) -> diffUTCTime now ts > observedDrvTTL) snapshot
-      classified <- for (Map.toAscList fresh) $ \(fp, (ts, st)) -> case st of
-        DrvCaRelevant -> pure (fp, ts, True, False)
-        DrvUnchecked -> do
-          isCa <- BuildTrace.isCaRelevantDrv store fp
-          pure (fp, ts, isCa, True)
-      let nonCa = Set.fromList [fp | (fp, _, False, _) <- classified]
-          newlyConfirmedCa = Map.fromList [(fp, (ts, DrvCaRelevant)) | (fp, ts, True, True) <- classified]
-          caCandidates = [fp | (fp, _, True, _) <- classified]
+      let (expired, fresh) = Map.partition (\e -> diffUTCTime now (odObservedAt e) > observedDrvTTL) snapshot
+      classified <- Map.traverseWithKey (classifyObservedDrv store) fresh
+      let caCandidates = [fp | (fp, e) <- Map.toAscList classified, odState e == DrvCaRelevant]
+          nonCa = Set.fromList [fp | (fp, e) <- Map.toAscList classified, odState e == DrvNotCaRelevant]
       chain <-
         if null caCandidates
           then pure BuildTrace.emptyResolvedChain
@@ -163,14 +191,24 @@ collectReadyObservedDrvs store observedDrvsRef = do
                 Set.member drvBase realizedDrvs
               ]
           toDrop = Map.keysSet expired <> nonCa <> realized
-      unless (Set.null toDrop && Map.null newlyConfirmedCa) $
-        atomicModifyIORef'
-          observedDrvsRef
-          (\m -> (Map.withoutKeys (Map.union newlyConfirmedCa m) toDrop, ()))
+          updateEntry fp currentEntry =
+            case Map.lookup fp snapshot of
+              Just observed
+                | odObservedAt observed == odObservedAt currentEntry ->
+                    fromMaybe currentEntry (Map.lookup fp classified)
+              _ -> currentEntry
+      atomically $ modifyTVar' tracker $ \current ->
+        let updated = Map.mapWithKey updateEntry current
+            stillMatchesSnapshot fp entry =
+              case Map.lookup fp snapshot of
+                Just observed -> odObservedAt observed == odObservedAt entry
+                Nothing -> False
+            toDropCurrent = Set.filter (\fp -> maybe False (stillMatchesSnapshot fp) (Map.lookup fp updated)) toDrop
+         in Map.withoutKeys updated toDropCurrent
       pure chain
 
-producer :: Store -> WatchManager -> IORef (Map FilePath (UTCTime, ObservedDrvState)) -> PushQueue.Queue -> IO (IO ())
-producer store mgr observedDrvsRef queue = do
+producer :: Store -> WatchManager -> ObservedDrvTracker -> PushQueue.Queue -> IO (IO ())
+producer store mgr observedDrvTracker queue = do
   storeDirText <- decodeUtf8With lenientDecode <$> Store.storeDir store
   let storeDirPath = toS storeDirText
   inFlight <- newTVarIO (0 :: Int)
@@ -183,7 +221,7 @@ producer store mgr observedDrvsRef queue = do
       ( bracket_
           (atomically $ modifyTVar' inFlight (+ 1))
           (atomically $ modifyTVar' inFlight (\n -> n - 1))
-          . queueStorePathAction store storeDirPath observedDrvsRef queue
+          . queueStorePathAction store storeDirPath observedDrvTracker queue
       )
   pure $ do
     -- Allow kernel-buffered inotify events from a just-finished build to be
@@ -209,26 +247,44 @@ parseCaLockPath fp =
           outName <- parseOutputName outPart
           pure (drvBase, outName)
 
-queueStorePathAction :: Store -> FilePath -> IORef (Map FilePath (UTCTime, ObservedDrvState)) -> PushQueue.Queue -> Event -> IO ()
-queueStorePathAction store storeDirPath observedDrvsRef queue (Removed lockFile _ _) = do
-  let filePath = dropLast 5 lockFile
-  if ".drv" `isSuffixOf` filePath
-    then do
+-- | Identify what kind of store path a removed @.lock@ file refers to.
+data LockFileTarget
+  = LockFileDrv FilePath
+  | LockFileCaOutput DerivationBasename OutputName
+  | LockFileOutput FilePath
+  deriving stock (Eq, Show)
+
+-- | Parse a removed store lock path without partial string slicing.
+parseLockFileTarget :: FilePath -> Maybe LockFileTarget
+parseLockFileTarget lockFile = do
+  withoutLock <- T.stripSuffix ".lock" (toS lockFile :: Text)
+  let filePath = toS withoutLock :: FilePath
+  pure $
+    if ".drv" `isSuffixOf` filePath
+      then LockFileDrv filePath
+      else case parseCaLockPath filePath of
+        Just (drvBase, outName) -> LockFileCaOutput drvBase outName
+        Nothing -> LockFileOutput filePath
+
+queueStorePathAction :: Store -> FilePath -> ObservedDrvTracker -> PushQueue.Queue -> Event -> IO ()
+queueStorePathAction store storeDirPath observedDrvTracker queue (Removed lockFile _ _) =
+  case parseLockFileTarget lockFile of
+    Just (LockFileDrv drvPath) -> do
       now <- getCurrentTime
-      atomicModifyIORef' observedDrvsRef (\m -> (Map.insert filePath (now, DrvUnchecked) m, ()))
-    else case parseCaLockPath filePath of
-      Just (drvBase, outName) ->
-        -- Floating-CA derivation build finished: Nix locked <resolved>.drv.<out>.lock.
-        -- Resolve the realized output path via the local build trace DB and queue it.
-        queryBuildTrace store (BuildTraceKey drvBase outName) >>= \case
-          Right (Just (BuildTraceValue outBase _)) -> do
-            let outPath = storeDirPath </> toS (renderBasename outBase)
-            queueOutput outPath
-          _ ->
-            -- Failed or cancelled builds also remove their .drv.<out>.lock without registering a trace.
-            pass
-      Nothing ->
-        queueOutput filePath
+      observeDrv observedDrvTracker drvPath now
+    Just (LockFileCaOutput drvBase outName) ->
+      -- Floating-CA derivation build finished: Nix locked <resolved>.drv.<out>.lock.
+      -- Resolve the realized output path via the local build trace DB and queue it.
+      queryBuildTrace store (BuildTraceKey drvBase outName) >>= \case
+        Right (Just (BuildTraceValue outBase _)) -> do
+          let outPath = storeDirPath </> toS (renderBasename outBase)
+          queueOutput outPath
+        _ ->
+          -- Failed or cancelled builds also remove their .drv.<out>.lock without registering a trace.
+          pass
+    Just (LockFileOutput filePath) ->
+      queueOutput filePath
+    Nothing -> pass
   where
     queueOutput fp =
       resolveStorePath store fp >>= \case
@@ -236,11 +292,7 @@ queueStorePathAction store storeDirPath observedDrvsRef queue (Removed lockFile 
         Right p -> atomically $ TBQueue.writeTBQueue queue p
 queueStorePathAction _ _ _ _ _ = return ()
 
-dropLast :: Int -> [a] -> [a]
-dropLast index xs = take (length xs - index) xs
-
 -- we queue store paths after their lock has been removed
 filterStoreLockEvents :: ActionPredicate
-filterStoreLockEvents (Removed fp _ _)
-  | ".lock" `isSuffixOf` fp = True
+filterStoreLockEvents (Removed fp _ _) = isJust (parseLockFileTarget fp)
 filterStoreLockEvents _ = False

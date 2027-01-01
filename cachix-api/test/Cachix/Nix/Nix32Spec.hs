@@ -3,9 +3,11 @@ module Cachix.Nix.Nix32Spec where
 import qualified Cachix.Nix.Nix32 as Nix32
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Char (digitToInt)
 import Protolude
 import Test.Hspec
+
+byteCount :: Int -> Nix32.ByteCount
+byteCount = Nix32.ByteCount . fromIntegral
 
 -- | Decode lowercase hexadecimal text.
 fromHex :: ByteString -> ByteString
@@ -42,22 +44,28 @@ spec = do
   describe "decode" $ do
     for_ vectors $ \(name, hex, nix32) ->
       it ("decodes a " <> name <> " digest as Nix does") $
-        Nix32.decode (BS.length (fromHex hex)) nix32 `shouldBe` Just (fromHex hex)
+        Nix32.decode (byteCount (BS.length (fromHex hex))) nix32 `shouldBe` Right (fromHex hex)
 
     it "rejects the letters that Nix32 omits" $
       for_ ("eotu" :: [Char]) $ \c ->
-        Nix32.decode 20 (toS (c : replicate 31 '0')) `shouldBe` Nothing
+        Nix32.decode (byteCount 20) (toS (c : replicate 31 '0')) `shouldBe` Left (Nix32.Nix32InvalidCharacter c 0)
+
+    it "reports the position of an invalid character" $
+      Nix32.decode (byteCount 20) "vw46m23bizj4n8afrc0fj19wrp7mj3e0" `shouldBe` Left (Nix32.Nix32InvalidCharacter 'e' 30)
 
     it "rejects uppercase letters" $
-      Nix32.decode 20 "VW46M23BIZJ4N8AFRC0FJ19WRP7MJ3C0" `shouldBe` Nothing
+      Nix32.decode (byteCount 20) "VW46M23BIZJ4N8AFRC0FJ19WRP7MJ3C0" `shouldBe` Left (Nix32.Nix32InvalidCharacter 'V' 0)
 
     it "rejects text of the wrong length" $ do
-      Nix32.decode 20 "vw46m23bizj4n8afrc0fj19wrp7mj3c" `shouldBe` Nothing
-      Nix32.decode 20 "vw46m23bizj4n8afrc0fj19wrp7mj3c00" `shouldBe` Nothing
+      Nix32.decode (byteCount 20) "vw46m23bizj4n8afrc0fj19wrp7mj3c" `shouldBe` Left (Nix32.Nix32WrongLength 32 31)
+      Nix32.decode (byteCount 20) "vw46m23bizj4n8afrc0fj19wrp7mj3c00" `shouldBe` Left (Nix32.Nix32WrongLength 32 33)
 
     -- 32 bytes need 52 digits, which hold 260 bits. The 4 extra bits must be 0.
     it "rejects a number that does not fit in the bytes" $
-      Nix32.decode 32 ("z" <> toS (replicate 51 '0')) `shouldBe` Nothing
+      Nix32.decode (byteCount 32) ("z" <> toS (replicate 51 '0')) `shouldBe` Left (Nix32.Nix32ValueOutOfRange 32)
+
+    it "round-trips the empty byte string" $
+      Nix32.decode (byteCount 0) "" `shouldBe` Right ""
 
   describe "byte order" $
     -- From doc/manual/source/protocols/nix32.md: Nix32 processes the hash
@@ -66,6 +74,13 @@ spec = do
       Nix32.encode (BS.pack (1 : replicate 19 0)) `shouldBe` toS (replicate 31 '0' <> "1")
       Nix32.encode (BS.pack (replicate 19 0 <> [0x80])) `shouldBe` "h" <> toS (replicate 31 '0')
 
-  describe "encodedLength" $
+  describe "encodedLength" $ do
     it "is the length of the Nix32 text" $
-      map Nix32.encodedLength [20, 32, 64] `shouldBe` [32, 52, 103]
+      map (Nix32.encodedLength . byteCount) [20, 32, 64] `shouldBe` [32, 52, 103]
+
+    it "is zero for zero bytes" $
+      Nix32.encodedLength (byteCount 0) `shouldBe` 0
+
+    it "accepts counts larger than Int" $
+      Nix32.encodedLength (Nix32.ByteCount (fromIntegral (maxBound :: Int) + 1))
+        `shouldSatisfy` (> fromIntegral (maxBound :: Int))

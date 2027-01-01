@@ -32,6 +32,7 @@
 module Cachix.API.V3.Codes
   ( -- * Codes
     Code (..),
+    CodeParseError (..),
     OrUnknown (..),
     RawError (..),
     toRawError,
@@ -51,6 +52,9 @@ module Cachix.API.V3.Codes
     PermissionError (..),
     Permission (..),
     fromPermission,
+    toPermission,
+    permissionText,
+    resourceKindText,
     Resource (..),
     ResourceKind (..),
     PaymentError,
@@ -79,11 +83,12 @@ import Data.Aeson
     Value (..),
     object,
     withObject,
+    withText,
     (.:),
     (.=),
   )
 import qualified Data.Aeson.KeyMap as KeyMap
-import Data.Aeson.Types (Parser, parseMaybe)
+import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Time.Clock (UTCTime)
@@ -128,14 +133,33 @@ class Code code where
   -- | Convert an error from a response to this type. 'Nothing' if the type does
   -- not have the code, or if a required field is missing or has the wrong type.
   parseCode :: RawError -> Maybe code
-  default parseCode :: (Generic code, GCode (Rep code)) => RawError -> Maybe code
-  parseCode = fmap to . gParseCode
+  default parseCode :: RawError -> Maybe code
+  parseCode = either (const Nothing) Just . parseCodeError
+
+  -- | Like 'parseCode', but says whether the code is unknown or whether a known
+  -- code could not be decoded.
+  parseCodeError :: RawError -> Either CodeParseError code
+  default parseCodeError :: (Generic code, GCode (Rep code)) => RawError -> Either CodeParseError code
+  parseCodeError = fmap to . gParseCode
+
+-- | Why a 'RawError' could not be converted to a known code.
+data CodeParseError
+  = -- | This library does not know the code.
+    UnknownCode Text
+  | -- | The code is known, but a required field is absent. The fields are the
+    -- code name and the field name.
+    MissingField Text Text
+  | -- | The code is known, but a field has the wrong type or format. The fields
+    -- are the code name, the field name, and the decoder error.
+    InvalidField Text Text Text
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (NFData)
 
 -- | The generic implementation of the default methods of 'Code'. The encoder
 -- returns the code name and the fields.
 class GCode f where
   gEncodeCode :: f p -> (Text, Map Text Value)
-  gParseCode :: RawError -> Maybe (f p)
+  gParseCode :: RawError -> Either CodeParseError (f p)
 
 instance (GCode f) => GCode (M1 D meta f) where
   gEncodeCode (M1 found) = gEncodeCode found
@@ -143,17 +167,25 @@ instance (GCode f) => GCode (M1 D meta f) where
 
 instance GCode V1 where
   gEncodeCode found = case found of {}
-  gParseCode _ = Nothing
+  gParseCode RawError {code} = Left (UnknownCode code)
 
 instance (GCode f, GCode g) => GCode (f :+: g) where
   gEncodeCode = \case
     L1 found -> gEncodeCode found
     R1 found -> gEncodeCode found
-  gParseCode raw = (L1 <$> gParseCode raw) <|> (R1 <$> gParseCode raw)
+  gParseCode raw =
+    case gParseCode raw of
+      Right found -> Right (L1 found)
+      Left err@(UnknownCode _) ->
+        case gParseCode raw of
+          Right found -> Right (R1 found)
+          Left (UnknownCode _) -> Left err
+          Left nextErr -> Left nextErr
+      Left err -> Left err
 
 instance (Constructor meta, GCodeFields f) => GCode (M1 C meta f) where
   gEncodeCode (M1 found) = gEncodeFields (constructorCode @meta) found
-  gParseCode = fmap M1 . gParseFields (constructorCode @meta)
+  gParseCode raw = fmap M1 (gParseFields (constructorCode @meta) raw)
 
 -- | The code name of a constructor: @PayloadTooLarge@ becomes @payload_too_large@.
 constructorCode :: forall (meta :: Meta). (Constructor meta) => Text
@@ -163,38 +195,54 @@ constructorCode = toS (constructorTagModifier codeOptions (conName (M1 Proxy :: 
 -- name of that constructor.
 class GCodeFields f where
   gEncodeFields :: Text -> f p -> (Text, Map Text Value)
-  gParseFields :: Text -> RawError -> Maybe (f p)
+  gParseFields :: Text -> RawError -> Either CodeParseError (f p)
 
 instance GCodeFields U1 where
   gEncodeFields name U1 = (name, mempty)
-  gParseFields name RawError {code} = U1 <$ guard (code == name)
+  gParseFields name RawError {code}
+    | code == name = Right U1
+    | otherwise = Left (UnknownCode code)
 
 instance (Code inner) => GCodeFields (M1 S ('MetaSel 'Nothing unpackedness strictness laziness) (K1 tag inner)) where
   gEncodeFields _ (M1 (K1 inner)) = (codeName inner, codeFields inner)
-  gParseFields _ = fmap (M1 . K1) . parseCode
+  gParseFields _ = fmap (M1 . K1) . parseCodeError
 
 instance (KnownSymbol field, ToJSON a, FromJSON a) => GCodeFields (M1 S ('MetaSel ('Just field) unpackedness strictness laziness) (K1 tag a)) where
   gEncodeFields name found = (name, gToFields found)
-  gParseFields name RawError {code, fields} = guard (code == name) *> gFromFields fields
+  gParseFields name RawError {code, fields}
+    | code == name = gFromFields name fields
+    | otherwise = Left (UnknownCode code)
 
 instance (GFields f, GFields g) => GCodeFields (f :*: g) where
   gEncodeFields name found = (name, gToFields found)
-  gParseFields name RawError {code, fields} = guard (code == name) *> gFromFields fields
+  gParseFields name RawError {code, fields}
+    | code == name = gFromFields name fields
+    | otherwise = Left (UnknownCode code)
 
 -- | Converts the named fields of a constructor to and from JSON fields.
 class GFields f where
   gToFields :: f p -> Map Text Value
-  gFromFields :: Map Text Value -> Maybe (f p)
+  gFromFields :: Text -> Map Text Value -> Either CodeParseError (f p)
 
 instance (GFields f, GFields g) => GFields (f :*: g) where
   gToFields (left :*: right) = gToFields left <> gToFields right
-  gFromFields fields = (:*:) <$> gFromFields fields <*> gFromFields fields
+  gFromFields codeName' fields = (:*:) <$> gFromFields codeName' fields <*> gFromFields codeName' fields
 
 instance (KnownSymbol field, ToJSON a, FromJSON a) => GFields (M1 S ('MetaSel ('Just field) unpackedness strictness laziness) (K1 tag a)) where
   gToFields (M1 (K1 found))
     | omitNothingFields codeOptions && omitField found = mempty
     | otherwise = Map.singleton (fieldName @field) (toJSON found)
-  gFromFields fields = M1 . K1 <$> maybe omittedField (parseMaybe parseJSON) (Map.lookup (fieldName @field) fields)
+  gFromFields codeName' fields =
+    case Map.lookup (fieldName @field) fields of
+      Nothing ->
+        maybe
+          (Left (MissingField codeName' (fieldName @field)))
+          (Right . M1 . K1)
+          omittedField
+      Just value ->
+        case parseEither parseJSON value of
+          Left detail -> Left (InvalidField codeName' (fieldName @field) (toS detail))
+          Right found -> Right (M1 (K1 found))
 
 fieldName :: forall field. (KnownSymbol field) => Text
 fieldName = toS (fieldLabelModifier codeOptions (symbolVal (Proxy :: Proxy field)))
@@ -202,7 +250,11 @@ fieldName = toS (fieldLabelModifier codeOptions (symbolVal (Proxy :: Proxy field
 -- | An error or warning from a response. A newer server can send codes that this
 -- version of the library does not have. 'Unknown' keeps such an error unchanged,
 -- so that the client can still show its message.
-data OrUnknown code = Known code | Unknown RawError
+data OrUnknown code
+  = Known code
+  | Unknown RawError
+  | -- | The code is known, but its value could not be decoded.
+    DecodeFailed RawError CodeParseError
   deriving stock (Eq, Show, Functor, Generic)
   deriving anyclass (NFData)
 
@@ -232,12 +284,17 @@ toRawError :: (Code code) => code -> RawError
 toRawError found = RawError {code = codeName found, message = codeMessage found, fields = codeFields found}
 
 fromRawError :: (Code code) => RawError -> OrUnknown code
-fromRawError raw = maybe (Unknown raw) Known (parseCode raw)
+fromRawError raw =
+  case parseCodeError raw of
+    Right found -> Known found
+    Left (UnknownCode _) -> Unknown raw
+    Left err -> DecodeFailed raw err
 
 orUnknownError :: (Code code) => OrUnknown code -> RawError
 orUnknownError = \case
   Known found -> toRawError found
   Unknown raw -> raw
+  DecodeFailed raw _ -> raw
 
 instance (Code code) => ToJSON (OrUnknown code) where
   toJSON = toJSON . orUnknownError
@@ -283,6 +340,7 @@ instance Code Void where
   codeFields = absurd
   codeMessage = absurd
   parseCode _ = Nothing
+  parseCodeError RawError {code} = Left (UnknownCode code)
 
 -- * Codes of each endpoint
 
@@ -309,23 +367,21 @@ data PermissionError = PermissionInsufficient {required :: Permission, resource 
 
 instance Code PermissionError where
   codeMessage PermissionInsufficient {required, resource = Resource {kind, name}} =
-    "The auth token does not have " <> permissionName required <> " permission for " <> kindName kind <> " '" <> name <> "'."
-    where
-      permissionName = \case
-        Read -> "read"
-        Write -> "write"
-        Admin -> "admin"
-      kindName = \case
-        Cache -> "cache"
-        Organization -> "organization"
-        Workspace -> "workspace"
+    "The auth token does not have " <> permissionText required <> " permission for " <> resourceKindText kind <> " '" <> name <> "'."
 
 -- | The same permissions as 'Types.Permission', but with the JSON format of the
 -- v3 HTTP API, such as @"read"@.
 data Permission = Read | Write | Admin
   deriving stock (Eq, Show, Enum, Bounded, Generic)
   deriving anyclass (NFData)
-  deriving (ToJSON, FromJSON) via Wire Permission
+
+instance ToJSON Permission where
+  toJSON = String . permissionText
+
+instance FromJSON Permission where
+  parseJSON = withText "Permission" $ \text -> case parsePermissionText text of
+    Just found -> pure found
+    Nothing -> Prelude.fail ("Unknown permission: " <> toS text)
 
 fromPermission :: Types.Permission -> Permission
 fromPermission = \case
@@ -333,11 +389,30 @@ fromPermission = \case
   Types.Write -> Write
   Types.Admin -> Admin
 
+toPermission :: Permission -> Types.Permission
+toPermission = \case
+  Read -> Types.Read
+  Write -> Types.Write
+  Admin -> Types.Admin
+
+permissionText :: Permission -> Text
+permissionText = \case
+  Read -> "read"
+  Write -> "write"
+  Admin -> "admin"
+
+parsePermissionText :: Text -> Maybe Permission
+parsePermissionText = \case
+  "read" -> Just Read
+  "write" -> Just Write
+  "admin" -> Just Admin
+  _ -> Nothing
+
 -- | The resource that a permission applies to:
 -- @{"kind": "cache", "name": "mycache"}@.
 --
 -- If a newer server sends a kind that this version does not have, the whole
--- error decodes as 'Unknown'.
+-- error decodes as 'DecodeFailed' with the raw payload preserved.
 data Resource = Resource {kind :: ResourceKind, name :: Text}
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
@@ -346,7 +421,27 @@ data Resource = Resource {kind :: ResourceKind, name :: Text}
 data ResourceKind = Cache | Organization | Workspace
   deriving stock (Eq, Show, Enum, Bounded, Generic)
   deriving anyclass (NFData)
-  deriving (ToJSON, FromJSON) via Wire ResourceKind
+
+instance ToJSON ResourceKind where
+  toJSON = String . resourceKindText
+
+instance FromJSON ResourceKind where
+  parseJSON = withText "ResourceKind" $ \text -> case parseResourceKindText text of
+    Just found -> pure found
+    Nothing -> Prelude.fail ("Unknown resource kind: " <> toS text)
+
+resourceKindText :: ResourceKind -> Text
+resourceKindText = \case
+  Cache -> "cache"
+  Organization -> "organization"
+  Workspace -> "workspace"
+
+parseResourceKindText :: Text -> Maybe ResourceKind
+parseResourceKindText = \case
+  "cache" -> Just Cache
+  "organization" -> Just Organization
+  "workspace" -> Just Workspace
+  _ -> Nothing
 
 -- | Why the plan of the account does not permit the operation (status 402). No
 -- endpoint gives such an error yet, so the type has no constructors.
@@ -413,18 +508,35 @@ data Problem
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NFData)
 
+instance Code Problem where
+  codeMessage = \case
+    Malformed -> "The request body is not valid JSON."
+    Missing -> "A required value is missing."
+    Invalid -> "The value has an invalid type or format."
+    TooMany {limit, actual} -> "Expected at most " <> show limit <> " entries, but found " <> show actual <> "."
+    Conflict {conflictsWith} -> "The value conflicts with the value at " <> locationName conflictsWith <> "."
+
 -- | The code name and its fields come from the 'Problem'. The instance adds the
 -- @location@ field.
 instance Code Violation where
-  codeName Violation {problem} = fst (gEncodeCode (from problem))
-  codeFields Violation {location, problem} = Map.insert "location" (toJSON location) (snd (gEncodeCode (from problem)))
+  codeName Violation {problem} = codeName problem
+  codeFields Violation {location, problem} = Map.insert "location" (toJSON location) (codeFields problem)
   codeMessage Violation {message} = message
-  parseCode raw@RawError {message, fields} =
-    Violation <$> fieldOf "location" fields <*> (to <$> gParseCode raw) <*> pure message
+  parseCode raw = either (const Nothing) Just (parseCodeError raw)
+  parseCodeError raw@RawError {message, fields} = do
+    problem <- (parseCodeError raw :: Either CodeParseError Problem)
+    location <- parseField (codeName problem) "location" fields
+    pure Violation {location, problem, message}
 
--- | Decode one field. 'Nothing' if the field is absent or has the wrong type.
-fieldOf :: (FromJSON a) => Text -> Map Text Value -> Maybe a
-fieldOf name fields = parseMaybe parseJSON =<< Map.lookup name fields
+-- | Decode one field, reporting whether it is absent or malformed.
+parseField :: (FromJSON a) => Text -> Text -> Map Text Value -> Either CodeParseError a
+parseField codeName' name fields =
+  case Map.lookup name fields of
+    Nothing -> Left (MissingField codeName' name)
+    Just value ->
+      case parseEither parseJSON value of
+        Left detail -> Left (InvalidField codeName' name (toS detail))
+        Right found -> Right found
 
 -- | The warnings that every endpoint can give.
 data CommonWarning
@@ -469,7 +581,16 @@ instance (Code w) => Code (Warning w) where
   codeMessage = \case
     Common found -> codeMessage found
     Specific found -> codeMessage found
-  parseCode raw = (Common <$> parseCode raw) <|> (Specific <$> parseCode raw)
+  parseCode raw = either (const Nothing) Just (parseCodeError raw)
+  parseCodeError raw =
+    case (parseCodeError raw :: Either CodeParseError CommonWarning) of
+      Right found -> Right (Common found)
+      Left err@(UnknownCode _) ->
+        case parseCodeError raw of
+          Right found -> Right (Specific found)
+          Left (UnknownCode _) -> Left err
+          Left specificErr -> Left specificErr
+      Left err -> Left err
 
 -- | A short name for a location, for use in messages: the name of the parameter,
 -- or the last field name of the pointer.
@@ -477,7 +598,6 @@ locationName :: Location -> Text
 locationName = \case
   InBody (Pointer segments) -> case lastMay segments of
     Just (Member name) -> name
-    Just (Index _) -> renderPointer (Pointer segments)
     Nothing -> renderPointer (Pointer segments)
   InQuery name -> name
   InHeader name -> name
@@ -501,40 +621,42 @@ data Location
 -- | A JSON Pointer (RFC 6901): the path to a value in a JSON document, such as
 -- @\/build_traces\/0\/key@.
 --
--- The segments contain unescaped text. 'renderPointer' and 'parsePointer' do the
--- escaping.
+-- RFC 6901 does not distinguish a field named @0@ from an array index @0@. Every
+-- reference token is therefore a 'Member'; 'renderPointer' and 'parsePointer'
+-- escape and unescape the tokens.
 newtype Pointer = Pointer [Segment]
   deriving stock (Eq, Ord, Show, Generic)
   deriving newtype (Semigroup, Monoid)
   deriving anyclass (NFData)
 
--- | One step of a pointer: a field of an object, or an index in an array.
-data Segment = Member Text | Index Natural
+-- | One reference token of a pointer. Array indices are just member names, such
+-- as @"0"@.
+newtype Segment = Member Text
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
 
 renderPointer :: Pointer -> Text
 renderPointer (Pointer segments) = foldMap (("/" <>) . segment) segments
   where
-    segment = \case
-      Member name -> Text.replace "/" "~1" (Text.replace "~" "~0" name)
-      Index position -> show position
+    segment (Member name) = Text.replace "/" "~1" (Text.replace "~" "~0" name)
 
--- | Parse a JSON Pointer. A number becomes an 'Index', because the text does not
--- show if the number is an array index or the name of a field.
+-- | Parse a JSON Pointer. Every non-empty pointer must begin with @/@, and each
+-- @~@ must be followed by @0@ or @1@.
 parsePointer :: Text -> Maybe Pointer
 parsePointer "" = Just (Pointer [])
 parsePointer text = do
   rest <- Text.stripPrefix "/" text
-  pure (Pointer (segment <$> Text.splitOn "/" rest))
+  Pointer <$> traverse parseSegment (Text.splitOn "/" rest)
   where
-    segment raw
-      | not (Text.null raw),
-        Text.all isDigit raw,
-        raw == "0" || not ("0" `Text.isPrefixOf` raw),
-        Just position <- readMaybe raw =
-          Index position
-      | otherwise = Member (Text.replace "~0" "~" (Text.replace "~1" "/" raw))
+    parseSegment raw = Member <$> unescapeToken raw
+
+    unescapeToken raw = go (Text.unpack raw) []
+      where
+        go [] acc = Just (Text.pack (reverse acc))
+        go ('~' : '0' : rest) acc = go rest ('~' : acc)
+        go ('~' : '1' : rest) acc = go rest ('/' : acc)
+        go ('~' : _) _ = Nothing
+        go (char : rest) acc = go rest (char : acc)
 
 instance ToJSON Location where
   toJSON = \case

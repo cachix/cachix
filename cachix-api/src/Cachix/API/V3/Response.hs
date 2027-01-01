@@ -54,6 +54,9 @@ module Cachix.API.V3.Response
 
     -- * Success
     Success (..),
+    Cursor (..),
+    Pagination (..),
+    paginationCursor,
     success,
 
     -- * Failure
@@ -75,14 +78,14 @@ import Cachix.API.V3.Codes
 import Data.Aeson
   ( FromJSON (..),
     ToJSON (..),
-    Value,
+    Value (..),
     object,
     withObject,
+    withText,
     (.:),
     (.:?),
     (.=),
   )
-import qualified Data.List.NonEmpty as NonEmpty
 import Data.SOP (I (..), NP (..), NS (..), SOP (..))
 import Data.Type.Equality (type (~))
 import Data.UUID (UUID)
@@ -170,12 +173,36 @@ instance FromJSON (Unchecked a) where
 
 -- * Success
 
+-- | A cursor that continues a paginated list.
+newtype Cursor = Cursor Text
+  deriving stock (Eq, Ord, Show, Generic)
+  deriving anyclass (NFData)
+
+instance ToJSON Cursor where
+  toJSON (Cursor text) = String text
+
+instance FromJSON Cursor where
+  parseJSON = withText "Cursor" (pure . Cursor)
+
+-- | Whether a successful response has another page.
+data Pagination
+  = -- | There are no more pages, or the endpoint does not return a list.
+    FinalPage
+  | -- | Use this cursor to get the next page.
+    NextPage Cursor
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (NFData)
+
+-- | The cursor of a pagination value, if there is another page.
+paginationCursor :: Pagination -> Maybe Cursor
+paginationCursor = \case
+  FinalPage -> Nothing
+  NextPage cursor -> Just cursor
+
 -- | A successful response.
 data Success w a = Success
   { successData :: a,
-    -- | The cursor to get the next page of a list. 'Nothing' if there are no more
-    -- pages, or if the endpoint does not return a list.
-    successNextCursor :: Maybe Text,
+    successPagination :: Pagination,
     successWarnings :: Warnings w
   }
   deriving stock (Eq, Show, Functor, Generic)
@@ -183,18 +210,22 @@ data Success w a = Success
 
 -- | A success without a cursor and without warnings.
 success :: a -> Success w a
-success result = Success result Nothing mempty
+success result = Success result FinalPage mempty
 
 instance (Code w, ToJSON a) => ToJSON (Success w a) where
-  toJSON (Success result cursor warnings) =
+  toJSON (Success result pagination warnings) =
     object $
       ["data" .= result]
-        <> ["next_cursor" .= next | next <- maybeToList cursor]
+        <> ["next_cursor" .= cursor | cursor <- maybeToList (paginationCursor pagination)]
         <> ["warnings" .= warnings | not (null (warningList warnings))]
 
 instance (Code w, FromJSON a) => FromJSON (Success w a) where
   parseJSON = withObject "Success" $ \obj ->
-    Success <$> obj .: "data" <*> obj .:? "next_cursor" <*> (fromMaybe mempty <$> obj .:? "warnings")
+    Success
+      <$> obj
+      .: "data"
+      <*> (maybe FinalPage NextPage <$> obj .:? "next_cursor")
+      <*> (fromMaybe mempty <$> obj .:? "warnings")
 
 -- * Failure
 
@@ -233,6 +264,7 @@ challenge = \case
   Known CredentialExpired -> InvalidTokenChallenge
   Known CredentialRevoked -> InvalidTokenChallenge
   Unknown _ -> InvalidTokenChallenge
+  DecodeFailed _ _ -> InvalidTokenChallenge
 
 -- | A failed response: the reason, and the fields that all failures have.
 data FailureResponse w nf e = FailureResponse
@@ -290,23 +322,38 @@ data ErrorBody (t :: Symbol) w x = ErrorBody RequestId x (Warnings w)
 class (KnownSymbol t) => ErrorPayload (t :: Symbol) x where
   toErrors :: x -> NonEmpty RawError
 
-  -- | Cannot fail. An error with a code that this version does not have becomes
-  -- 'Unknown'.
-  fromErrors :: NonEmpty RawError -> x
+  -- | Rejects a response whose @errors@ list has the wrong length, or whose
+  -- error cannot be decoded. An error with a code that this version does not
+  -- have becomes 'Unknown'; a known code with malformed fields becomes
+  -- 'DecodeFailed'.
+  fromErrors :: NonEmpty RawError -> Either Text x
 
 instance (KnownSymbol t, Code code) => ErrorPayload t (OrUnknown code) where
   toErrors = pure . orUnknownError
-  fromErrors = fromRawError . NonEmpty.head
+  fromErrors errors = case errors of
+    raw :| [] -> Right (fromRawError raw)
+    _ -> Left (cardinalityError @t 1 (length errors))
 
 instance (KnownSymbol t, Code code) => ErrorPayload t (NonEmpty (OrUnknown code)) where
   toErrors = fmap orUnknownError
-  fromErrors = fmap fromRawError
+  fromErrors = Right . fmap fromRawError
 
 -- | A failure with one error that has no details. The @code@ of the error is the same
 -- as the @type@ of the failure.
 instance (FixedMessage t) => ErrorPayload t () where
   toErrors () = pure RawError {code = typeName @t, message = fixedMessage @t, fields = mempty}
-  fromErrors _ = ()
+  fromErrors errors = case errors of
+    _ :| [] -> Right ()
+    _ -> Left (cardinalityError @t 1 (length errors))
+
+cardinalityError :: forall t. (KnownSymbol t) => Int -> Int -> Text
+cardinalityError expected actual =
+  "Expected exactly "
+    <> show expected
+    <> " error for "
+    <> typeName @t
+    <> ", got "
+    <> show actual
 
 -- | The message of a failure that has no details.
 class (KnownSymbol t) => FixedMessage (t :: Symbol) where
@@ -354,10 +401,11 @@ instance (Code w, ErrorPayload t x) => FromJSON (ErrorBody t w x) where
     unless (kind == typeName @t) $
       Prelude.fail ("Expected the type " <> toS (typeName @t) <> ", got " <> toS kind)
     errors <- maybe (Prelude.fail "Expected at least one error") pure . nonEmpty =<< obj .: "errors"
+    payload <- either (Prelude.fail . toS) pure (fromErrors @t errors)
     ErrorBody
       <$> obj
       .: "request_id"
-      <*> pure (fromErrors @t errors)
+      <*> pure payload
       <*> (fromMaybe mempty <$> obj .:? "warnings")
 
 -- | Adds the @WWW-Authenticate@ header to a 401 response. The header depends on the

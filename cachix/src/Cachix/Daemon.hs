@@ -96,7 +96,7 @@ new daemonEnv nixStore daemonOptions daemonLogger daemonPushOptions daemonCacheN
   daemonBinaryCache <- Push.getBinaryCache daemonLogger daemonEnv authToken daemonCacheName
   Deprecation.emitCapabilityDeprecations
     (noticeTracker daemonEnv)
-    [Capabilities.publishBuildTraces, Capabilities.buildTraceDependencies]
+    [Capabilities.publishBuildTraces]
     (BinaryCache.capabilities daemonBinaryCache)
 
   daemonSubscriptionManagerThread <- newEmptyMVar

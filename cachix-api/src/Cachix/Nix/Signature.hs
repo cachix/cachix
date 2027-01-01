@@ -1,5 +1,7 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Nix signatures, such as the @Sig@ line of a narinfo:
 --
@@ -84,6 +86,7 @@ renderSignature (Signature name bytes) = renderKeyName name <> ":" <> renderSign
 newtype KeyName = KeyName Text
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData)
+  deriving (FromJSON, ToJSON, Swagger.ToSchema, OpenApi.ToSchema) via AsTypedText KeyName
 
 parseKeyName :: Text -> Maybe KeyName
 parseKeyName name =
@@ -97,6 +100,7 @@ renderKeyName (KeyName name) = name
 newtype SignatureBytes = SignatureBytes ByteString
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData)
+  deriving (FromJSON, ToJSON, Swagger.ToSchema, OpenApi.ToSchema) via AsTypedText SignatureBytes
 
 -- | 'Nothing' if there are no bytes.
 makeSignatureBytes :: ByteString -> Maybe SignatureBytes
@@ -117,35 +121,90 @@ rawSignatureBytes (SignatureBytes bytes) = bytes
 
 -- Instances
 
-instance FromJSON KeyName where
+-- | Schema metadata shared by Swagger and OpenAPI.
+data TextSchema = TextSchema
+  { textSchemaDescription :: Text,
+    textSchemaPattern :: Maybe Text,
+    textSchemaMinLength :: Maybe Integer,
+    textSchemaMaxLength :: Maybe Integer
+  }
+
+-- | A validated text type with a parser, renderer and schema metadata.
+class (Typeable a) => TypedText a where
+  typedTextName :: Text
+  typedTextError :: Text
+  parseTypedText :: Text -> Maybe a
+  renderTypedText :: a -> Text
+  typedTextSchema :: TextSchema
+
+instance TypedText KeyName where
+  typedTextName = "KeyName"
+  typedTextError = "Expected a key name that is not empty and has no colon"
+  parseTypedText = parseKeyName
+  renderTypedText = renderKeyName
+  typedTextSchema =
+    TextSchema
+      { textSchemaDescription = "A Nix signing key name; non-empty and without a colon",
+        textSchemaPattern = Just "^[^:]+$",
+        textSchemaMinLength = Just 1,
+        textSchemaMaxLength = Nothing
+      }
+
+instance TypedText SignatureBytes where
+  typedTextName = "SignatureBytes"
+  typedTextError = "Expected one or more bytes in base64"
+  parseTypedText = parseSignatureBytes
+  renderTypedText = renderSignatureBytes
+  typedTextSchema =
+    TextSchema
+      { textSchemaDescription = "Base64-encoded signature bytes with padding (at least one byte)",
+        textSchemaPattern = Just "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+        textSchemaMinLength = Just 4,
+        textSchemaMaxLength = Nothing
+      }
+
+-- | Newtype whose instances derive the standard text codecs and schemas from
+-- 'TypedText'.
+newtype AsTypedText a = AsTypedText a
+
+instance (TypedText a) => FromJSON (AsTypedText a) where
   parseJSON =
-    withText "KeyName" $
-      maybe (Prelude.fail "Expected a key name that is not empty and has no colon") pure . parseKeyName
+    withText (toS (typedTextName @a)) $
+      maybe (Prelude.fail (toS (typedTextError @a))) (pure . AsTypedText) . parseTypedText @a
 
-instance ToJSON KeyName where
-  toJSON = toJSON . renderKeyName
-  toEncoding = toEncoding . renderKeyName
+instance (TypedText a) => ToJSON (AsTypedText a) where
+  toJSON (AsTypedText value) = toJSON (renderTypedText value)
+  toEncoding (AsTypedText value) = toEncoding (renderTypedText value)
 
-instance FromJSON SignatureBytes where
-  parseJSON =
-    withText "SignatureBytes" $
-      maybe (Prelude.fail "Expected one or more bytes in base64") pure . parseSignatureBytes
+swaggerSchema :: forall a. (TypedText a) => Swagger.Schema
+swaggerSchema =
+  let schema = typedTextSchema @a
+   in mempty
+        { Swagger._schemaDescription = Just (textSchemaDescription schema),
+          Swagger._schemaParamSchema =
+            mempty
+              { Swagger._paramSchemaType = Just Swagger.SwaggerString,
+                Swagger._paramSchemaPattern = textSchemaPattern schema,
+                Swagger._paramSchemaMinLength = textSchemaMinLength schema,
+                Swagger._paramSchemaMaxLength = textSchemaMaxLength schema
+              }
+        }
 
-instance ToJSON SignatureBytes where
-  toJSON = toJSON . renderSignatureBytes
-  toEncoding = toEncoding . renderSignatureBytes
+openApiSchema :: forall a. (TypedText a) => OpenApi.Schema
+openApiSchema =
+  let schema = typedTextSchema @a
+   in mempty
+        { OpenApi._schemaDescription = Just (textSchemaDescription schema),
+          OpenApi._schemaType = Just OpenApi.OpenApiString,
+          OpenApi._schemaPattern = textSchemaPattern schema,
+          OpenApi._schemaMinLength = textSchemaMinLength schema,
+          OpenApi._schemaMaxLength = textSchemaMaxLength schema
+        }
 
--- Swagger and OpenAPI schemas. These types are strings in JSON, so each one uses
--- the schema of 'Text'.
+instance (TypedText a) => Swagger.ToSchema (AsTypedText a) where
+  declareNamedSchema _ =
+    pure (Swagger.NamedSchema (Just (typedTextName @a)) (swaggerSchema @a))
 
-instance Swagger.ToSchema KeyName where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToSchema SignatureBytes where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema KeyName where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema SignatureBytes where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
+instance (TypedText a) => OpenApi.ToSchema (AsTypedText a) where
+  declareNamedSchema _ =
+    pure (OpenApi.NamedSchema (Just (typedTextName @a)) (openApiSchema @a))

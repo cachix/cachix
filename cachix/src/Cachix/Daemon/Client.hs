@@ -1,4 +1,11 @@
-module Cachix.Daemon.Client (push, stop) where
+module Cachix.Daemon.Client
+  ( push,
+    stop,
+    PushOutcome (..),
+    recordPushOutcome,
+    pushOutcomeExitCode,
+  )
+where
 
 import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.CNix (logStorePathWarning)
@@ -38,6 +45,23 @@ data SocketError
   | -- | Failed to decode a message from the socket
     SocketDecodingError !Text
   deriving stock (Show)
+
+-- | Typed accumulator for the outcome of a push event stream.
+data PushOutcome
+  = PushSucceeded
+  | PushFailed
+  deriving stock (Eq, Show)
+
+-- | Record one push event without changing an already failed outcome.
+recordPushOutcome :: PushOutcome -> PushEventMessage -> PushOutcome
+recordPushOutcome PushFailed _ = PushFailed
+recordPushOutcome PushSucceeded msg = case msg of
+  PushStorePathFailed _ _ -> PushFailed
+  _ -> PushSucceeded
+
+pushOutcomeExitCode :: PushOutcome -> ExitCode
+pushOutcomeExitCode PushSucceeded = ExitSuccess
+pushOutcomeExitCode PushFailed = toExitCode DaemonPushFailure
 
 instance Exception SocketError where
   displayException = \case
@@ -158,33 +182,30 @@ push _env daemonOptions daemonPushOptions cliPaths = do
     withSocketComm daemonOptions sock $ \receive _send ->
       Progress.withConsoleRegions $ do
         progressState <- Daemon.Progress.newProgressState
-        failureRef <- newIORef False
 
-        fix $ \loop -> do
-          mmsg <- atomically receive
-          case mmsg of
-            Nothing -> return ()
-            Just (Left err) -> do
-              putErrText $ toS $ displayException err
-              exitFailure
-            Just (Right msg) -> do
-              case msg of
-                Protocol.DaemonPong -> loop
-                Protocol.DaemonPushEvent pushEvent -> do
-                  Daemon.Progress.displayPushEvent progressState pushEvent
-                  case eventMessage pushEvent of
-                    PushStorePathFailed _ _ -> do
-                      writeIORef failureRef True
-                      loop
-                    PushFinished -> do
-                      hasFailures <- readIORef failureRef
-                      if hasFailures
-                        then exitWith (toExitCode DaemonPushFailure)
-                        else exitSuccess
-                    _ -> loop
-                Protocol.DaemonError err -> handleDaemonError err
-                Protocol.DaemonExit exitStatus -> handleDaemonExit exitStatus
-                Protocol.DaemonDiagnosticsResult _ -> loop
+        let loop :: PushOutcome -> IO ()
+            loop outcome = do
+              mmsg <- atomically receive
+              case mmsg of
+                Nothing -> do
+                  putErrText "The daemon closed the connection before the push finished."
+                  exitFailure
+                Just (Left err) -> do
+                  putErrText $ toS $ displayException err
+                  exitFailure
+                Just (Right msg) ->
+                  case msg of
+                    Protocol.DaemonPong -> loop outcome
+                    Protocol.DaemonPushEvent pushEvent -> do
+                      Daemon.Progress.displayPushEvent progressState pushEvent
+                      let outcome' = recordPushOutcome outcome (eventMessage pushEvent)
+                      case eventMessage pushEvent of
+                        PushFinished -> exitWith (pushOutcomeExitCode outcome')
+                        _ -> loop outcome'
+                    Protocol.DaemonError err -> handleDaemonError err
+                    Protocol.DaemonExit exitStatus -> handleDaemonExit exitStatus
+                    Protocol.DaemonDiagnosticsResult _ -> loop outcome
+        loop PushSucceeded
 
 -- | Tell the daemon to stop and wait for it to gracefully exit
 stop :: Env -> DaemonOptions -> IO ()

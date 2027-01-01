@@ -8,6 +8,7 @@
 -- the @build-trace-entry-v3@ JSON schema of Nix. See @test/data/nix/README.md@.
 module Cachix.Nix.BuildTraceSpec where
 
+import Cachix.API.V3.CacheName (CacheName, CacheNameError (..), mkCacheName, renderCacheName)
 import qualified Cachix.Nix.API as Nix
 import Cachix.Nix.BuildTrace
 import qualified Cachix.Nix.Signature as Signature
@@ -17,8 +18,7 @@ import qualified Crypto.PubKey.Ed25519 as Ed25519
 import Data.Aeson (FromJSON, Value, eitherDecode, eitherDecodeFileStrict, encode, toJSON)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
-import Data.Char (digitToInt)
-import Protolude hiding (key, trace)
+import Protolude hiding (trace)
 import Servant.API (parseUrlPiece, toUrlPiece)
 import Servant.Links (fieldLink)
 import Test.Hspec
@@ -53,7 +53,7 @@ verifies message signature =
     _ -> False
 
 fingerprintOf :: BuildTrace -> ByteString
-fingerprintOf trace = buildTraceFingerprint (key trace) (outPath (value trace))
+fingerprintOf = buildTraceFingerprint
 
 spec :: Spec
 spec = do
@@ -72,7 +72,9 @@ spec = do
     it "has the derivation output of the build trace in the key" $ do
       trace <- decodeFile @BuildTrace "simple.json"
       StorePath.renderDerivationBasename (drvPath (key trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
+      StorePath.renderDerivationBasename (buildTraceKeyDerivationBasename (key trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
       StorePath.renderOutputName (outputName (key trace)) `shouldBe` "foo"
+      StorePath.renderBasename (buildTraceValueOutputBasename (value trace)) `shouldBe` "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo"
 
   describe "BuildTraceValue" $ do
     for_ ["unkeyed-simple.json", "unkeyed-with-signature.json"] $ \name ->
@@ -146,7 +148,8 @@ spec = do
     it "does not verify with a changed output path" $ do
       trace <- decodeFile @BuildTrace "simple.json"
       signature <- decodeFile @Signature.Signature "simple-sig.json"
-      verifies (buildTraceFingerprint (key trace) (outPathOf "bar")) signature `shouldBe` False
+      let changed = trace {value = (value trace) {outPath = outPathOf "bar"}}
+      verifies (buildTraceFingerprint changed) signature `shouldBe` False
 
   -- From doc/manual/source/protocols/binary-cache in Nix: a binary cache has the
   -- value of each build trace at build-trace-v2/<drvBaseName>/<outputName>.doi.
@@ -156,8 +159,9 @@ spec = do
     it "has the route build-trace-v2/<drvBaseName>/<outputName>.doi" $ do
       let drv = StorePath.parseDerivationBasename "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv"
           file = BuildTraceFile <$> StorePath.parseOutputName "out"
-          getLink = fieldLink Nix.getBuildTrace "mycache" <$> drv <*> file
-          headLink = fieldLink Nix.headBuildTrace "mycache" <$> drv <*> file
+          cache = either (panic . show) identity (mkCacheName "mycache")
+          getLink = fieldLink Nix.getBuildTrace cache <$> drv <*> file
+          headLink = fieldLink Nix.headBuildTrace cache <$> drv <*> file
       (toUrlPiece <$> getLink) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
       (toUrlPiece <$> headLink) `shouldBe` Just "cache/mycache/build-trace-v2/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-bar.drv/out.doi"
 
@@ -173,6 +177,22 @@ spec = do
 
     it "strips only one .doi suffix" $
       (StorePath.renderOutputName . buildTraceFileOutput <$> parseFile "out.doi.doi") `shouldBe` Right "out.doi"
+  describe "CacheName" $ do
+    it "accepts non-empty names without whitespace or path separators" $
+      fmap renderCacheName (mkCacheName "my-cache_1.example") `shouldBe` Right "my-cache_1.example"
+
+    it "rejects empty names and invalid characters" $ do
+      mkCacheName "" `shouldBe` Left CacheNameEmpty
+      mkCacheName "a/b" `shouldBe` Left (CacheNameContainsPathSeparator '/')
+      mkCacheName "a\\b" `shouldBe` Left (CacheNameContainsPathSeparator '\\')
+      mkCacheName "a b" `shouldBe` Left (CacheNameContainsWhitespace ' ')
+      mkCacheName "a\tb" `shouldBe` Left (CacheNameContainsWhitespace '\t')
+
+    it "validates JSON and URL wire values" $ do
+      fmap renderCacheName (eitherDecode "\"mycache\"" :: Either [Char] CacheName) `shouldBe` Right "mycache"
+      (eitherDecode "\"bad/name\"" :: Either [Char] CacheName) `shouldSatisfy` isLeft
+      fmap renderCacheName (parseUrlPiece @CacheName "mycache") `shouldBe` Right "mycache"
+      parseUrlPiece @CacheName "bad/name" `shouldSatisfy` isLeft
   where
     outPathOf name =
       fromMaybe (panic "bad test path") (StorePath.parseBasename ("g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-" <> name))

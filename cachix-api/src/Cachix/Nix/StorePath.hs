@@ -1,4 +1,7 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Validated parts of Nix store paths, as they appear on the wire.
 --
@@ -21,6 +24,7 @@ module Cachix.Nix.StorePath
     parseStorePathHashPart,
     renderStorePathHashPart,
     storePathHashPartOf,
+    compressHash,
 
     -- * Basenames
     Basename,
@@ -47,14 +51,13 @@ where
 import qualified Cachix.Nix.Nix32 as Nix32
 import qualified Crypto.Hash as Crypto
 import Data.Aeson (FromJSON (..), ToJSON (..), withText)
-import qualified Data.Aeson as Aeson
-import qualified Data.Aeson.Types as Aeson
 import qualified Data.ByteArray as BA
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper)
 import qualified Data.OpenApi as OpenApi
 import qualified Data.Swagger as Swagger
 import qualified Data.Text as Text
+import Numeric.Natural (Natural)
 import Protolude hiding (hash)
 import Servant.API (FromHttpApiData (..), ToHttpApiData (..))
 import qualified Prelude
@@ -64,6 +67,9 @@ import qualified Prelude
 newtype StorePathName = StorePathName Text
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData)
+  deriving
+    (FromJSON, ToJSON, FromHttpApiData, ToHttpApiData, Swagger.ToSchema, OpenApi.ToSchema, Swagger.ToParamSchema, OpenApi.ToParamSchema)
+    via AsTypedText StorePathName
 
 -- | Port of @checkName@ in Nix @src/libstore/path.cc@.
 parseStorePathName :: Text -> Maybe StorePathName
@@ -87,13 +93,23 @@ isValidName name =
 newtype StorePathHashPart = StorePathHashPart ByteString
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData)
+  deriving
+    (FromJSON, ToJSON, FromHttpApiData, ToHttpApiData, Swagger.ToSchema, OpenApi.ToSchema, Swagger.ToParamSchema, OpenApi.ToParamSchema)
+    via AsTypedText StorePathHashPart
 
 hashPartBytes :: Int
 hashPartBytes = 20
 
+hashPartByteCount :: Nix32.ByteCount
+hashPartByteCount = Nix32.ByteCount (fromIntegral hashPartBytes)
+
+hashPartLength :: Int
+hashPartLength = fromIntegral (Nix32.encodedLength hashPartByteCount)
+
 -- | Parse the 32 Nix base-32 characters of a hash part.
 parseStorePathHashPart :: Text -> Maybe StorePathHashPart
-parseStorePathHashPart = fmap StorePathHashPart . Nix32.decode hashPartBytes
+parseStorePathHashPart =
+  fmap StorePathHashPart . either (const Nothing) Just . Nix32.decode hashPartByteCount
 
 renderStorePathHashPart :: StorePathHashPart -> Text
 renderStorePathHashPart (StorePathHashPart bytes) = Nix32.encode bytes
@@ -105,25 +121,48 @@ renderStorePathHashPart (StorePathHashPart bytes) = Nix32.encode bytes
 -- @src/libstore/store-dir-config.cc@.
 storePathHashPartOf :: ByteString -> StorePathHashPart
 storePathHashPartOf fingerprint =
-  StorePathHashPart $ compressHash hashPartBytes (BA.convert (Crypto.hash fingerprint :: Crypto.Digest Crypto.SHA256))
+  StorePathHashPart $
+    foldDigest
+      (fromIntegral hashPartBytes)
+      (BA.convert (Crypto.hash fingerprint :: Crypto.Digest Crypto.SHA256))
 
 -- | Fold a digest into @size@ bytes: byte @i@ of the digest is XORed into
--- byte @i mod size@ of the result.
+-- byte @i mod size@ of the result. Returns an error for a non-positive size.
 -- Port of @compressHash@ in Nix @src/libutil/hash.cc@.
-compressHash :: Int -> ByteString -> ByteString
-compressHash size digest =
-  BS.pack [foldl' xor 0 [BS.index digest j | j <- [i, i + size .. BS.length digest - 1]] | i <- [0 .. size - 1]]
+compressHash :: Int -> ByteString -> Either Text ByteString
+compressHash size digest
+  | size <= 0 = Left ("Expected a positive size for compressHash, got " <> show size)
+  | otherwise = Right (foldDigest (fromIntegral size) digest)
+
+foldDigest :: Natural -> ByteString -> ByteString
+foldDigest size digest
+  | size == 0 = BS.empty
+  | otherwise =
+      BS.pack
+        [ foldl'
+            xor
+            0
+            [ BS.index digest (fromIntegral j)
+            | j <- takeWhile (< digestLength) [i, i + size ..]
+            ]
+        | i <- [0 .. size - 1]
+        ]
+  where
+    digestLength = fromIntegral (BS.length digest) :: Natural
 
 -- | A store path without its store directory: a hash part, a dash and a name.
 -- For example, @g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-hello-2.12@.
 data Basename = Basename StorePathHashPart StorePathName
   deriving stock (Eq, Ord, Show, Generic)
   deriving anyclass (NFData)
+  deriving
+    (FromJSON, ToJSON, FromHttpApiData, ToHttpApiData, Swagger.ToSchema, OpenApi.ToSchema, Swagger.ToParamSchema, OpenApi.ToParamSchema)
+    via AsTypedText Basename
 
 -- | Parse a basename, for example @<hash>-hello-2.12@.
 parseBasename :: Text -> Maybe Basename
 parseBasename basename = do
-  let (hash, rest) = Text.splitAt (Nix32.encodedLength hashPartBytes) basename
+  let (hash, rest) = Text.splitAt hashPartLength basename
   Basename
     <$> parseStorePathHashPart hash
     <*> (parseStorePathName =<< Text.stripPrefix "-" rest)
@@ -144,6 +183,9 @@ basenameName (Basename _ name) = name
 newtype DerivationBasename = DerivationBasename Basename
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData)
+  deriving
+    (FromJSON, ToJSON, FromHttpApiData, ToHttpApiData, Swagger.ToSchema, OpenApi.ToSchema, Swagger.ToParamSchema, OpenApi.ToParamSchema)
+    via AsTypedText DerivationBasename
 
 parseDerivationBasename :: Text -> Maybe DerivationBasename
 parseDerivationBasename text = do
@@ -165,6 +207,9 @@ derivationBasenameHash = basenameHash . derivationBasename
 newtype OutputName = OutputName Text
   deriving stock (Eq, Ord, Show)
   deriving newtype (NFData)
+  deriving
+    (FromJSON, ToJSON, FromHttpApiData, ToHttpApiData, Swagger.ToSchema, OpenApi.ToSchema, Swagger.ToParamSchema, OpenApi.ToParamSchema)
+    via AsTypedText OutputName
 
 parseOutputName :: Text -> Maybe OutputName
 parseOutputName name = OutputName name <$ guard (isValidName name)
@@ -172,16 +217,12 @@ parseOutputName name = OutputName name <$ guard (isValidName name)
 renderOutputName :: OutputName -> Text
 renderOutputName (OutputName name) = name
 
--- Instances
+-- Wire codecs and schemas
 
 -- | Parse text from the wire, with an error message that names what was expected.
 parseWith :: Text -> (Text -> Maybe a) -> Text -> Either Text a
 parseWith expected parser text =
   maybeToRight ("Expected " <> expected <> ", got " <> show text) (parser text)
-
-parseJSONWith :: Prelude.String -> Text -> (Text -> Maybe a) -> Aeson.Value -> Aeson.Parser a
-parseJSONWith typeName expected parser =
-  withText typeName $ either (Prelude.fail . toS) pure . parseWith expected parser
 
 storePathNameExpected, storePathHashPartExpected, basenameExpected, derivationBasenameExpected, outputNameExpected :: Text
 storePathNameExpected = "a valid store path name"
@@ -190,106 +231,146 @@ basenameExpected = "a store path basename"
 derivationBasenameExpected = "a store path basename that ends in .drv"
 outputNameExpected = "a valid output name"
 
-instance FromJSON StorePathHashPart where
-  parseJSON = parseJSONWith "StorePathHashPart" storePathHashPartExpected parseStorePathHashPart
+-- | Schema metadata shared by Swagger and OpenAPI.
+data TextSchema = TextSchema
+  { textSchemaDescription :: Text,
+    textSchemaPattern :: Maybe Text,
+    textSchemaMinLength :: Maybe Integer,
+    textSchemaMaxLength :: Maybe Integer
+  }
 
-instance ToJSON StorePathHashPart where
-  toJSON = toJSON . renderStorePathHashPart
-  toEncoding = toEncoding . renderStorePathHashPart
+-- | A validated text type with a parser, renderer and schema metadata.
+class (Typeable a) => TypedText a where
+  typedTextName :: Text
+  parseTypedText :: Text -> Either Text a
+  renderTypedText :: a -> Text
+  typedTextSchema :: TextSchema
 
-instance FromJSON StorePathName where
-  parseJSON = parseJSONWith "StorePathName" storePathNameExpected parseStorePathName
+instance TypedText StorePathName where
+  typedTextName = "StorePathName"
+  parseTypedText = parseWith storePathNameExpected parseStorePathName
+  renderTypedText = renderStorePathName
+  typedTextSchema =
+    storePathNameSchema
+      { textSchemaDescription = "A Nix store path name"
+      }
 
-instance ToJSON StorePathName where
-  toJSON = toJSON . renderStorePathName
-  toEncoding = toEncoding . renderStorePathName
+instance TypedText StorePathHashPart where
+  typedTextName = "StorePathHashPart"
+  parseTypedText = parseWith storePathHashPartExpected parseStorePathHashPart
+  renderTypedText = renderStorePathHashPart
+  typedTextSchema =
+    TextSchema
+      { textSchemaDescription = "A 32-character Nix base-32 store path hash",
+        textSchemaPattern = Just "^[0-9abcdfghijklmnpqrsvwxyz]{32}$",
+        textSchemaMinLength = Just 32,
+        textSchemaMaxLength = Just 32
+      }
 
-instance FromJSON Basename where
-  parseJSON = parseJSONWith "Basename" basenameExpected parseBasename
+instance TypedText Basename where
+  typedTextName = "Basename"
+  parseTypedText = parseWith basenameExpected parseBasename
+  renderTypedText = renderBasename
+  typedTextSchema =
+    TextSchema
+      { textSchemaDescription = "A Nix store path basename: a 32-character hash, a dash and a store path name",
+        textSchemaPattern = Just "^[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]{1,211}$",
+        textSchemaMinLength = Just 34,
+        textSchemaMaxLength = Just 244
+      }
 
-instance ToJSON Basename where
-  toJSON = toJSON . renderBasename
-  toEncoding = toEncoding . renderBasename
+instance TypedText DerivationBasename where
+  typedTextName = "DerivationBasename"
+  parseTypedText = parseWith derivationBasenameExpected parseDerivationBasename
+  renderTypedText = renderDerivationBasename
+  typedTextSchema =
+    TextSchema
+      { textSchemaDescription = "A Nix store derivation basename: a store path basename ending in .drv",
+        textSchemaPattern = Just "^[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]{0,207}\\.drv$",
+        textSchemaMinLength = Just 37,
+        textSchemaMaxLength = Just 244
+      }
 
-instance FromJSON DerivationBasename where
-  parseJSON = parseJSONWith "DerivationBasename" derivationBasenameExpected parseDerivationBasename
+instance TypedText OutputName where
+  typedTextName = "OutputName"
+  parseTypedText = parseWith outputNameExpected parseOutputName
+  renderTypedText = renderOutputName
+  typedTextSchema =
+    storePathNameSchema
+      { textSchemaDescription = "A Nix derivation output name"
+      }
 
-instance ToJSON DerivationBasename where
-  toJSON = toJSON . renderDerivationBasename
-  toEncoding = toEncoding . renderDerivationBasename
+storePathNameSchema :: TextSchema
+storePathNameSchema =
+  TextSchema
+    { textSchemaDescription = "A Nix store path name",
+      textSchemaPattern = Just "^[0-9A-Za-z+._?=-]{1,211}$",
+      textSchemaMinLength = Just 1,
+      textSchemaMaxLength = Just 211
+    }
 
-instance FromJSON OutputName where
-  parseJSON = parseJSONWith "OutputName" outputNameExpected parseOutputName
+-- | Newtype whose instances derive the standard text codecs and schemas from
+-- 'TypedText', so each wire type only needs its own instances once.
+newtype AsTypedText a = AsTypedText a
 
-instance ToJSON OutputName where
-  toJSON = toJSON . renderOutputName
-  toEncoding = toEncoding . renderOutputName
+instance (TypedText a) => FromJSON (AsTypedText a) where
+  parseJSON = withText (toS (typedTextName @a)) $ \text ->
+    case parseTypedText @a text of
+      Left message -> Prelude.fail (toS message)
+      Right value -> pure (AsTypedText value)
 
-instance FromHttpApiData Basename where
-  parseUrlPiece = parseWith basenameExpected parseBasename
+instance (TypedText a) => ToJSON (AsTypedText a) where
+  toJSON (AsTypedText value) = toJSON (renderTypedText value)
+  toEncoding (AsTypedText value) = toEncoding (renderTypedText value)
 
-instance ToHttpApiData Basename where
-  toUrlPiece = renderBasename
+instance (TypedText a) => FromHttpApiData (AsTypedText a) where
+  parseUrlPiece = fmap AsTypedText . parseTypedText @a
 
-instance FromHttpApiData DerivationBasename where
-  parseUrlPiece = parseWith derivationBasenameExpected parseDerivationBasename
+instance (TypedText a) => ToHttpApiData (AsTypedText a) where
+  toUrlPiece (AsTypedText value) = renderTypedText value
 
-instance ToHttpApiData DerivationBasename where
-  toUrlPiece = renderDerivationBasename
+swaggerSchema :: forall a. (TypedText a) => Swagger.Schema
+swaggerSchema =
+  let schema = typedTextSchema @a
+   in mempty
+        { Swagger._schemaDescription = Just (textSchemaDescription schema),
+          Swagger._schemaParamSchema =
+            mempty
+              { Swagger._paramSchemaType = Just Swagger.SwaggerString,
+                Swagger._paramSchemaPattern = textSchemaPattern schema,
+                Swagger._paramSchemaMinLength = textSchemaMinLength schema,
+                Swagger._paramSchemaMaxLength = textSchemaMaxLength schema
+              }
+        }
 
-instance FromHttpApiData OutputName where
-  parseUrlPiece = parseWith outputNameExpected parseOutputName
+openApiSchema :: forall a. (TypedText a) => OpenApi.Schema
+openApiSchema =
+  let schema = typedTextSchema @a
+   in mempty
+        { OpenApi._schemaDescription = Just (textSchemaDescription schema),
+          OpenApi._schemaType = Just OpenApi.OpenApiString,
+          OpenApi._schemaPattern = textSchemaPattern schema,
+          OpenApi._schemaMinLength = textSchemaMinLength schema,
+          OpenApi._schemaMaxLength = textSchemaMaxLength schema
+        }
 
-instance ToHttpApiData OutputName where
-  toUrlPiece = renderOutputName
+instance (TypedText a) => Swagger.ToSchema (AsTypedText a) where
+  declareNamedSchema _ =
+    pure (Swagger.NamedSchema (Just (typedTextName @a)) (swaggerSchema @a))
 
--- Swagger and OpenAPI schemas. These types are strings in JSON, so each one uses
--- the schema of 'Text'.
+instance (TypedText a) => OpenApi.ToSchema (AsTypedText a) where
+  declareNamedSchema _ =
+    pure (OpenApi.NamedSchema (Just (typedTextName @a)) (openApiSchema @a))
 
-instance Swagger.ToSchema StorePathHashPart where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
+instance (TypedText a) => Swagger.ToParamSchema (AsTypedText a) where
+  toParamSchema _ =
+    let schema = typedTextSchema @a
+     in mempty
+          { Swagger._paramSchemaType = Just Swagger.SwaggerString,
+            Swagger._paramSchemaPattern = textSchemaPattern schema,
+            Swagger._paramSchemaMinLength = textSchemaMinLength schema,
+            Swagger._paramSchemaMaxLength = textSchemaMaxLength schema
+          }
 
-instance Swagger.ToSchema StorePathName where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToSchema Basename where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToSchema DerivationBasename where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToSchema OutputName where
-  declareNamedSchema _ = Swagger.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema StorePathHashPart where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema StorePathName where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema Basename where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema DerivationBasename where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToSchema OutputName where
-  declareNamedSchema _ = OpenApi.declareNamedSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToParamSchema Basename where
-  toParamSchema _ = Swagger.toParamSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToParamSchema DerivationBasename where
-  toParamSchema _ = Swagger.toParamSchema (Proxy :: Proxy Text)
-
-instance Swagger.ToParamSchema OutputName where
-  toParamSchema _ = Swagger.toParamSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToParamSchema Basename where
-  toParamSchema _ = OpenApi.toParamSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToParamSchema DerivationBasename where
-  toParamSchema _ = OpenApi.toParamSchema (Proxy :: Proxy Text)
-
-instance OpenApi.ToParamSchema OutputName where
-  toParamSchema _ = OpenApi.toParamSchema (Proxy :: Proxy Text)
+instance (TypedText a) => OpenApi.ToParamSchema (AsTypedText a) where
+  toParamSchema _ = openApiSchema @a

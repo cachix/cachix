@@ -3,20 +3,51 @@
 
 -- | Typed V3 HTTP client and batch publisher for build traces and dependency edges.
 module Cachix.Client.BuildTrace.Client
-  ( PublishOutcomeReport (..),
+  ( -- * Outcome reporting
+    PublishOutcomeReport (..),
     emptyPublishOutcomeReport,
+    mkPublishOutcomeReport,
     emitPublishReportWarnings,
+
+    -- * Public signing keys
+    PublicKeyEntry (..),
+    parsePublicKeyEntry,
+    parsePublicKeyEntries,
     resolveSigningKeyName,
+    resolveSigningKeyNameFromEntries,
+
+    -- * Signing
     signBuildTrace,
+    selectTraceSignatures,
+    selectTraceSignaturesFromEntries,
+
+    -- * Publishing
+    Domain (..),
+    PublishConfig (..),
+    PublishContext (..),
+    PublishProgress (..),
+    emptyPublishProgress,
+    BatchOutcome (..),
+    BatchOutcomeStatus (..),
+    mkBatchOutcome,
     queryMissingBuildTraces,
     publishBuildTraceBatch,
     publishResolvedChain,
+    publishResolvedChainTyped,
+    publishSequentially,
+
+    -- * Outcome classification
+    OutcomeDisposition (..),
+    OutcomeReport (..),
+    classifyBuildTraceOutcome,
+    classifyBuildTraceOutcomeReport,
+    outcomeDispositionIsStored,
+    outcomeDispositionIsUsableDependencyTarget,
 
     -- * Pure helpers (exported for testing)
-    classifyBuildTraceOutcome,
-    selectTraceSignatures,
     pruneDependenciesForUnstoredTraces,
     splitDependencies,
+    packByWeight,
     planPublishBatches,
   )
 where
@@ -33,7 +64,7 @@ import Cachix.API.V3.BuildTraces
     TraceKey (..),
     TraceSignature (..),
     TraceValue (..),
-    isStored,
+    dependencyTargetKeys,
     makeBuildTraceBatchWithDeps,
     makeMissingTracesBatch,
     matchBuildTraceResults,
@@ -45,10 +76,11 @@ import Cachix.API.V3.BuildTraces
     renderResultsMismatch,
   )
 import Cachix.API.V3.BuildTraces.Codes (BuildTraceError (..), PublishWarning)
-import Cachix.API.V3.CacheName (CacheName (..))
+import Cachix.API.V3.CacheName (CacheName (..), renderCacheName)
 import Cachix.API.V3.Codes (OrUnknown (..), Warning, warningList)
 import Cachix.API.V3.Response (Failure (..), FailureResponse (..), Success (..), unchecked)
 import Cachix.Client.BuildTrace.Graph (ResolvedChain (..))
+import Cachix.Client.BuildTrace.Graph qualified as Graph
 import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Secrets (SigningKey (..))
 import Cachix.Client.V3 (renderCode, renderFailure, runV3, v3Client)
@@ -76,11 +108,29 @@ data PublishOutcomeReport = PublishOutcomeReport
   deriving stock (Eq, Show)
 
 emptyPublishOutcomeReport :: PublishOutcomeReport
-emptyPublishOutcomeReport = PublishOutcomeReport [] [] []
+emptyPublishOutcomeReport = mkPublishOutcomeReport [] [] []
+
+-- | Construct a report with the canonical deduplication and ordering invariants
+-- for errors, server warnings, and client warnings.
+mkPublishOutcomeReport ::
+  [Text] ->
+  [OrUnknown (Warning PublishWarning)] ->
+  [Text] ->
+  PublishOutcomeReport
+mkPublishOutcomeReport errors serverWarnings warnings =
+  PublishOutcomeReport
+    { porErrors = ordNub errors,
+      porServerWarnings = nub serverWarnings,
+      porWarnings = ordNub warnings
+    }
+
+normalizePublishOutcomeReport :: PublishOutcomeReport -> PublishOutcomeReport
+normalizePublishOutcomeReport PublishOutcomeReport {porErrors, porServerWarnings, porWarnings} =
+  mkPublishOutcomeReport porErrors porServerWarnings porWarnings
 
 instance Semigroup PublishOutcomeReport where
   a <> b =
-    PublishOutcomeReport
+    mkPublishOutcomeReport
       (porErrors a <> porErrors b)
       (porServerWarnings a <> porServerWarnings b)
       (porWarnings a <> porWarnings b)
@@ -94,7 +144,25 @@ emitPublishReportWarnings :: Deprecation.NoticeTracker -> PublishOutcomeReport -
 emitPublishReportWarnings tracker PublishOutcomeReport {porServerWarnings, porWarnings} = do
   Deprecation.emitV3Warnings tracker porServerWarnings
   for_ porWarnings $ \w ->
-    Deprecation.emitNotice tracker ("build-trace-warning:" <> w) ("build traces: " <> w)
+    Deprecation.emitNoticeKey tracker (Deprecation.BuildTraceWarningNotice w) ("build traces: " <> w)
+
+-- | A parsed @publicSigningKeys@ entry: @@"<key-name>:<base64-pubkey>"@.
+data PublicKeyEntry = PublicKeyEntry
+  { pkeKeyName :: KeyName,
+    pkePublicKey :: Text
+  }
+  deriving stock (Eq, Show)
+
+parsePublicKeyEntry :: Text -> Maybe PublicKeyEntry
+parsePublicKeyEntry entry = do
+  let (namePart, rest) = T.breakOn ":" entry
+  keyName <- parseKeyName namePart
+  publicKey <- T.stripPrefix ":" rest
+  guard (not (T.null publicKey))
+  pure PublicKeyEntry {pkeKeyName = keyName, pkePublicKey = publicKey}
+
+parsePublicKeyEntries :: [Text] -> [PublicKeyEntry]
+parsePublicKeyEntries = mapMaybe parsePublicKeyEntry
 
 -- | Resolve the authoritative signing 'KeyName' for a cache's 'SigningKey'.
 --
@@ -102,21 +170,20 @@ emitPublishReportWarnings tracker PublishOutcomeReport {porServerWarnings, porWa
 -- advertised @publicSigningKeys@ (@"<key-name>:<base64-pubkey>"@). Falls back
 -- to @cacheName.domain-1@ only when no matching public key is listed.
 resolveSigningKeyName :: Text -> Text -> [Text] -> SigningKey -> Maybe KeyName
-resolveSigningKeyName cacheName domain publicKeys (SigningKey sk) =
+resolveSigningKeyName cacheName domain publicKeys =
+  resolveSigningKeyNameFromEntries cacheName domain (parsePublicKeyEntries publicKeys)
+
+resolveSigningKeyNameFromEntries :: Text -> Text -> [PublicKeyEntry] -> SigningKey -> Maybe KeyName
+resolveSigningKeyNameFromEntries cacheName domain publicKeys (SigningKey sk) =
   let expectedPubB64 = decodeUtf8With lenientDecode (B64.encode (unPublicKey (toPublicKey sk)))
-      matchingName =
-        head
-          [ name
-          | entry <- publicKeys,
-            let (name, rest) = T.breakOn ":" entry,
-            T.stripPrefix ":" rest == Just expectedPubB64
-          ]
-   in parseKeyName (fromMaybe (cacheName <> "." <> domain <> "-1") matchingName)
+      matchingName = pkeKeyName <$> find ((== expectedPubB64) . pkePublicKey) publicKeys
+      fallbackName = parseKeyName (cacheName <> "." <> domain <> "-1")
+   in matchingName <|> fallbackName
 
 -- | Sign a build trace with the cache's secret Ed25519 key (for self-signed caches).
 signBuildTrace :: KeyName -> SigningKey -> BuildTrace -> Maybe TraceSignature
-signBuildTrace kn (SigningKey sk) (BuildTrace k (BuildTraceValue out _)) =
-  let fp = buildTraceFingerprint k out
+signBuildTrace kn (SigningKey sk) bt =
+  let fp = buildTraceFingerprint bt
       sigBytes = unSignature (dsign sk fp)
    in TraceSignature kn <$> makeSignatureBytes sigBytes
 
@@ -135,15 +202,16 @@ selectTraceSignatures ::
   -- | Existing signatures read from the local Nix store.
   [Signature] ->
   [TraceSignature]
-selectTraceSignatures publicKeys mLocalSig existingSigs =
-  let advertisedNames =
-        Set.fromList
-          [ kn
-          | entry <- publicKeys,
-            let (namePart, rest) = T.breakOn ":" entry,
-            not (T.null rest),
-            Just kn <- [parseKeyName namePart]
-          ]
+selectTraceSignatures publicKeys =
+  selectTraceSignaturesFromEntries (parsePublicKeyEntries publicKeys)
+
+selectTraceSignaturesFromEntries ::
+  [PublicKeyEntry] ->
+  Maybe TraceSignature ->
+  [Signature] ->
+  [TraceSignature]
+selectTraceSignaturesFromEntries publicKeys mLocalSig existingSigs =
+  let advertisedNames = Set.fromList (map pkeKeyName publicKeys)
       extra = maybeToList mLocalSig
       filteredExisting
         | not (Set.null advertisedNames) =
@@ -153,6 +221,68 @@ selectTraceSignatures publicKeys mLocalSig existingSigs =
         | otherwise =
             [TraceSignature kn sb | Signature kn sb <- existingSigs]
    in take (fromIntegral maxSignaturesPerBuildTrace) (ordNub (extra <> filteredExisting))
+
+-- | Typed publishing configuration shared by the publishing entry points.
+newtype Domain = Domain {renderDomain :: Text}
+  deriving stock (Eq, Show)
+
+data PublishConfig = PublishConfig
+  { pcCacheName :: CacheName,
+    pcDomain :: Domain,
+    pcPublicKeys :: [PublicKeyEntry],
+    pcAuthToken :: Maybe Token
+  }
+
+data PublishContext = PublishContext
+  { pctxClientEnv :: ClientEnv,
+    pctxConfig :: PublishConfig,
+    pctxSigningKey :: Maybe SigningKey,
+    pctxCapabilities :: Capabilities
+  }
+
+-- | Accumulated report plus the dependency pruning state shared by later batches.
+data PublishProgress = PublishProgress
+  { ppReport :: PublishOutcomeReport,
+    ppRejectedSources :: Set TraceKey,
+    ppUnusableTargets :: Set TraceKey
+  }
+  deriving stock (Eq, Show)
+
+emptyPublishProgress :: PublishProgress
+emptyPublishProgress = PublishProgress emptyPublishOutcomeReport Set.empty Set.empty
+
+instance Semigroup PublishProgress where
+  a <> b =
+    PublishProgress
+      { ppReport = ppReport a <> ppReport b,
+        ppRejectedSources = ppRejectedSources a <> ppRejectedSources b,
+        ppUnusableTargets = ppUnusableTargets a <> ppUnusableTargets b
+      }
+
+instance Monoid PublishProgress where
+  mempty = emptyPublishProgress
+
+data BatchOutcomeStatus = BatchContinue | BatchHalt
+  deriving stock (Eq, Show)
+
+-- | The result of publishing one batch and whether later batches may proceed.
+data BatchOutcome = BatchOutcome
+  { boProgress :: PublishProgress,
+    boStatus :: BatchOutcomeStatus
+  }
+  deriving stock (Eq, Show)
+
+mkBatchOutcome :: PublishProgress -> BatchOutcome
+mkBatchOutcome progress =
+  BatchOutcome
+    { boProgress = progress,
+      boStatus = if null (porErrors (ppReport progress)) then BatchContinue else BatchHalt
+    }
+
+data MissingQueryProgress = MissingQueryProgress
+  { mqpMissingKeys :: Set TraceKey,
+    mqpReport :: PublishOutcomeReport
+  }
 
 -- | Query @POST \/api\/v3-alpha\/cache\/{cache}\/build-traces\/missing@ in chunks.
 -- Returns @Left report@ on authentication, permission, billing, or not-found
@@ -166,64 +296,59 @@ queryMissingBuildTraces ::
   IO (Either PublishOutcomeReport (Set TraceKey, PublishOutcomeReport))
 queryMissingBuildTraces _ _ _ [] = pure (Right (Set.empty, emptyPublishOutcomeReport))
 queryMissingBuildTraces clientEnv token cacheName keysList = do
-  let cn = CacheName cacheName
-      batches = chunksOf (fromIntegral maxMissingKeysPerBatch) (ordNub keysList)
-  go cn batches Set.empty emptyPublishOutcomeReport
+  let batches = chunksOf (fromIntegral maxMissingKeysPerBatch) (ordNub keysList)
+  result <- runExceptT (foldM step (MissingQueryProgress Set.empty emptyPublishOutcomeReport) batches)
+  pure $ case result of
+    Left fatalReport -> Left (normalizePublishOutcomeReport fatalReport)
+    Right progress ->
+      Right
+        ( mqpMissingKeys progress,
+          normalizePublishOutcomeReport (mqpReport progress)
+        )
   where
+    cn = CacheName cacheName
     liftMissingWarnings = map (fmap (fmap absurd)) . warningList
 
-    go _ [] accKeys accReport =
-      pure $
-        Right
-          ( accKeys,
-            accReport
-              { porServerWarnings = nub (porServerWarnings accReport),
-                porWarnings = ordNub (porWarnings accReport)
-              }
-          )
-    go cn (chunk : rest) accKeys accReport =
+    step progress chunk =
       case makeMissingTracesBatch chunk of
         Left errs ->
-          go
-            cn
-            rest
-            (accKeys <> Set.fromList chunk)
-            (accReport <> PublishOutcomeReport [] [] ["Invalid missing-traces request batch: " <> show errs])
+          pure $
+            addQueryReport
+              (mkPublishOutcomeReport [] [] ["Invalid missing-traces request batch: " <> show errs])
+              (addQueryKeys chunk progress)
         Right batch -> do
-          res <- runV3 clientEnv (V3.missingBuildTraces v3Client token cn (unchecked batch))
+          res <- liftIO (runV3 clientEnv (V3.missingBuildTraces v3Client token cn (unchecked batch)))
           case res of
             Right (Right (Success (MissingTracesResponse absent) _ warnings)) ->
-              go
-                cn
-                rest
-                (accKeys <> Set.fromList absent)
-                (accReport <> PublishOutcomeReport [] (liftMissingWarnings warnings) [])
+              pure $
+                addQueryKeys absent $
+                  addQueryReport
+                    (mkPublishOutcomeReport [] (liftMissingWarnings warnings) [])
+                    progress
             Right (Left failureResp)
               | isFatalMissingFailure (failureReason failureResp) ->
-                  pure $
-                    Left $
-                      accReport
-                        <> PublishOutcomeReport
-                          [renderFailure failureResp]
-                          (liftMissingWarnings (failureWarnings failureResp))
-                          []
+                  throwE $
+                    mqpReport progress
+                      <> mkPublishOutcomeReport
+                        [renderFailure failureResp]
+                        (liftMissingWarnings (failureWarnings failureResp))
+                        []
               | otherwise ->
-                  go
-                    cn
-                    rest
-                    (accKeys <> Set.fromList chunk)
-                    ( accReport
-                        <> PublishOutcomeReport
-                          []
-                          (liftMissingWarnings (failureWarnings failureResp))
-                          ["Failed to query missing build traces (will upload chunk): " <> renderFailure failureResp]
-                    )
+                  pure $
+                    addQueryKeys chunk $
+                      addQueryReport
+                        ( mkPublishOutcomeReport
+                            []
+                            (liftMissingWarnings (failureWarnings failureResp))
+                            ["Failed to query missing build traces (will upload chunk): " <> renderFailure failureResp]
+                        )
+                        progress
             Left err ->
-              go
-                cn
-                rest
-                (accKeys <> Set.fromList chunk)
-                (accReport <> PublishOutcomeReport [] [] ["HTTP error querying missing build traces (will upload chunk): " <> show err])
+              pure $
+                addQueryKeys chunk $
+                  addQueryReport
+                    (mkPublishOutcomeReport [] [] ["HTTP error querying missing build traces (will upload chunk): " <> show err])
+                    progress
 
     isFatalMissingFailure = \case
       Unauthenticated _ -> True
@@ -231,6 +356,14 @@ queryMissingBuildTraces clientEnv token cacheName keysList = do
       PermissionDenied _ -> True
       NotFound _ -> True
       _ -> False
+
+addQueryKeys :: [TraceKey] -> MissingQueryProgress -> MissingQueryProgress
+addQueryKeys keys progress =
+  progress {mqpMissingKeys = mqpMissingKeys progress <> Set.fromList keys}
+
+addQueryReport :: PublishOutcomeReport -> MissingQueryProgress -> MissingQueryProgress
+addQueryReport report progress =
+  progress {mqpReport = mqpReport progress <> report}
 
 -- | Publish a single validated 'BuildTraceBatch' and inspect per-trace outcomes
 -- via 'matchBuildTraceResults' as well as server warnings.
@@ -241,73 +374,110 @@ publishBuildTraceBatch ::
   BuildTraceBatch ->
   IO PublishOutcomeReport
 publishBuildTraceBatch clientEnv token cacheName batch =
-  bpoReport <$> publishBuildTraceBatchDetailed clientEnv token cacheName batch
+  ppReport . boProgress <$> publishBuildTraceBatchDetailed clientEnv token cacheName batch
 
-data BatchPublishOutcome = BatchPublishOutcome
-  { bpoReport :: PublishOutcomeReport,
-    bpoRejectedSources :: Set TraceKey,
-    bpoUnusableTargets :: Set TraceKey
-  }
-
--- | Like 'publishBuildTraceBatch', also recording rejected source traces and
--- unusable dependency targets (matching server @filterAcceptedEdges@).
+-- | Like 'publishBuildTraceBatch', also recording rejected source traces,
+-- unusable dependency targets, and whether later batches should stop.
 publishBuildTraceBatchDetailed ::
   ClientEnv ->
   Token ->
   Text ->
   BuildTraceBatch ->
-  IO BatchPublishOutcome
+  IO BatchOutcome
 publishBuildTraceBatchDetailed clientEnv token cacheName batch = do
   let cn = CacheName cacheName
   res <- runV3 clientEnv (V3.publishBuildTraces v3Client token cn (unchecked batch))
   pure $ case res of
     Left err ->
-      BatchPublishOutcome (PublishOutcomeReport [show err] [] []) Set.empty Set.empty
+      errorBatchOutcome (mkPublishOutcomeReport [show err] [] [])
     Right (Left failureResp) ->
-      BatchPublishOutcome
-        (PublishOutcomeReport [renderFailure failureResp] (warningList (failureWarnings failureResp)) [])
-        Set.empty
-        Set.empty
+      errorBatchOutcome
+        (mkPublishOutcomeReport [renderFailure failureResp] (warningList (failureWarnings failureResp)) [])
     Right (Right (Success results _ warnings)) ->
       let serverWarnings = warningList warnings
        in case matchBuildTraceResults batch results of
             Left mismatches ->
-              BatchPublishOutcome
-                (PublishOutcomeReport (map renderResultsMismatch (toList mismatches)) serverWarnings [])
-                Set.empty
-                Set.empty
+              errorBatchOutcome
+                (mkPublishOutcomeReport (map renderResultsMismatch (toList mismatches)) serverWarnings [])
             Right outcomes ->
-              let (outcomeErrors, outcomeWarnings) =
-                    foldMap (uncurry classifyBuildTraceOutcome) (Map.toAscList outcomes)
+              let outcomeReports =
+                    [ (tk, classifyBuildTraceOutcomeReport tk outcome)
+                    | (tk, outcome) <- Map.toAscList outcomes
+                    ]
+                  outcomeErrors = concatMap (orErrors . snd) outcomeReports
+                  outcomeWarnings = concatMap (orWarnings . snd) outcomeReports
                   rejectedSources =
                     Set.fromList
                       [ tk
-                      | (tk, outcome) <- Map.toAscList outcomes,
-                        not (isStored outcome)
+                      | (tk, outcomeReport) <- outcomeReports,
+                        not (outcomeDispositionIsStored (orDisposition outcomeReport))
                       ]
                   unusableTargets =
                     Set.fromList
                       [ tk
-                      | (tk, outcome) <- Map.toAscList outcomes,
-                        not (isUsableDependencyTarget outcome)
+                      | (tk, outcomeReport) <- outcomeReports,
+                        not (outcomeDispositionIsUsableDependencyTarget (orDisposition outcomeReport))
                       ]
-               in BatchPublishOutcome
-                    (PublishOutcomeReport outcomeErrors serverWarnings outcomeWarnings)
-                    rejectedSources
-                    unusableTargets
+               in mkBatchOutcome
+                    PublishProgress
+                      { ppReport = mkPublishOutcomeReport outcomeErrors serverWarnings outcomeWarnings,
+                        ppRejectedSources = rejectedSources,
+                        ppUnusableTargets = unusableTargets
+                      }
+  where
+    errorBatchOutcome report =
+      mkBatchOutcome
+        PublishProgress
+          { ppReport = report,
+            ppRejectedSources = Set.empty,
+            ppUnusableTargets = Set.empty
+          }
 
--- | Whether a per-trace publish outcome leaves a compatible trace stored in
--- the cache that subsequent dependency edges can reference as a target.
---
--- 'OutcomeStored' and a compatible 'KeyConflict' (same drv basename,
--- first-write-wins, without 'DerivationConflict') leave a compatible trace
--- stored. 'DerivationConflict', standalone 'InvalidSignature', unknown
--- rejections, and 'OutcomeUnknown' do not.
-isUsableDependencyTarget :: BuildTraceOutcome -> Bool
-isUsableDependencyTarget = \case
-  OutcomeStored -> True
-  OutcomeRejected errs -> any isKeyConflict errs && not (any isDerivationConflict errs)
-  OutcomeUnknown _ -> False
+-- | How a per-trace publish outcome affects storage and dependency usability.
+data OutcomeDisposition
+  = DispositionStored
+  | DispositionKeyConflict
+  | DispositionDerivationConflict
+  | DispositionInvalidSignature
+  | DispositionRejectedUnknown
+  | DispositionUnknownOutcome
+  deriving stock (Eq, Show)
+
+-- | Classified per-trace result: disposition plus rendered errors/warnings.
+data OutcomeReport = OutcomeReport
+  { orDisposition :: OutcomeDisposition,
+    orErrors :: [Text],
+    orWarnings :: [Text]
+  }
+  deriving stock (Eq, Show)
+
+-- | Classify a per-trace publish outcome with explicit precedence:
+-- derivation conflict, then key conflict, then invalid signature, then unknown
+-- rejection, and finally unknown outcome. Conflicts take precedence over
+-- invalid-signature errors.
+classifyBuildTraceOutcomeReport :: TraceKey -> BuildTraceOutcome -> OutcomeReport
+classifyBuildTraceOutcomeReport tk outcome = case outcome of
+  OutcomeStored -> mkOutcomeReport DispositionStored [] []
+  OutcomeRejected errs
+    | any isDerivationConflict errs ->
+        mkOutcomeReport DispositionDerivationConflict [] []
+    | any isKeyConflict errs ->
+        mkOutcomeReport DispositionKeyConflict [] []
+    | any isInvalidSig errs ->
+        mkOutcomeReport
+          DispositionInvalidSignature
+          [renderTraceKey tk <> " rejected: " <> renderOutcomeErrors errs]
+          []
+    | otherwise ->
+        mkOutcomeReport
+          DispositionRejectedUnknown
+          []
+          [renderTraceKey tk <> " rejected with unknown error: " <> renderOutcomeErrors errs]
+  OutcomeUnknown raw ->
+    mkOutcomeReport
+      DispositionUnknownOutcome
+      []
+      [renderTraceKey tk <> " returned unknown outcome: " <> raw]
   where
     isKeyConflict = \case
       Known KeyConflict {} -> True
@@ -317,31 +487,37 @@ isUsableDependencyTarget = \case
       Known DerivationConflict {} -> True
       _ -> False
 
--- | Classify a single per-trace publish outcome into @(errors, warnings)@.
-classifyBuildTraceOutcome :: TraceKey -> BuildTraceOutcome -> ([Text], [Text])
-classifyBuildTraceOutcome tk outcome = case outcome of
-  OutcomeStored -> ([], [])
-  OutcomeRejected errs
-    | any isConflict errs -> ([], [])
-    | any isInvalidSig errs ->
-        ( [renderTraceKey tk <> " rejected: " <> T.intercalate "; " (map renderCode (toList errs))],
-          []
-        )
-    | otherwise ->
-        ( [],
-          [renderTraceKey tk <> " rejected with unknown error: " <> T.intercalate "; " (map renderCode (toList errs))]
-        )
-  OutcomeUnknown raw ->
-    ([], [renderTraceKey tk <> " returned unknown outcome: " <> raw])
-  where
-    isConflict = \case
-      Known KeyConflict {} -> True
-      Known DerivationConflict {} -> True
-      _ -> False
-
     isInvalidSig = \case
       Known InvalidSignature -> True
       _ -> False
+
+    renderOutcomeErrors = T.intercalate "; " . map renderCode . toList
+
+mkOutcomeReport :: OutcomeDisposition -> [Text] -> [Text] -> OutcomeReport
+mkOutcomeReport disposition errors warnings =
+  let report = mkPublishOutcomeReport errors [] warnings
+   in OutcomeReport
+        { orDisposition = disposition,
+          orErrors = porErrors report,
+          orWarnings = porWarnings report
+        }
+
+-- | Compatibility wrapper returning the rendered @(errors, warnings)@ pair.
+classifyBuildTraceOutcome :: TraceKey -> BuildTraceOutcome -> ([Text], [Text])
+classifyBuildTraceOutcome tk outcome =
+  let OutcomeReport {orErrors, orWarnings} = classifyBuildTraceOutcomeReport tk outcome
+   in (orErrors, orWarnings)
+
+outcomeDispositionIsStored :: OutcomeDisposition -> Bool
+outcomeDispositionIsStored = \case
+  DispositionStored -> True
+  _ -> False
+
+outcomeDispositionIsUsableDependencyTarget :: OutcomeDisposition -> Bool
+outcomeDispositionIsUsableDependencyTarget = \case
+  DispositionStored -> True
+  DispositionKeyConflict -> True
+  _ -> False
 
 renderTraceKey :: TraceKey -> Text
 renderTraceKey TraceKey {drvBasename, outputName} =
@@ -361,26 +537,31 @@ pruneDependenciesForUnstoredTraces ::
 pruneDependenciesForUnstoredTraces rejectedSources unusableTargets deps
   | Set.null rejectedSources && Set.null unusableTargets = (deps, [])
   | otherwise =
-      let (kept, dropped) = foldl' step ([], 0 :: Int) deps
+      let outcomes = map pruneEntry deps
+          kept = mapMaybe fst outcomes
+          dropped = sum (map snd outcomes)
           warns =
             [ "Skipped " <> show dropped <> " build-trace dependency edge(s) referencing unstored or conflicted trace(s)."
             | dropped > 0
             ]
-       in (reverse kept, warns)
+       in (kept, warns)
   where
-    step (acc, dropped) entry@DependencyEntry {from, dependsOn = DependencyTargets {traces = mTs}} =
-      let targets = fromMaybe [] mTs
+    pruneEntry entry@DependencyEntry {from, dependsOn} =
+      let targets = dependencyTargetKeys dependsOn
           sourceRejected = case from of
             SourceTrace d o -> Set.member (TraceKey d o) rejectedSources
             SourceOutput _ -> False
        in if sourceRejected
-            then (acc, dropped + length targets)
+            then (Nothing, length targets)
             else
-              let keptTargets = filter (\t -> not (Set.member t unusableTargets)) targets
+              let keptTargets = filter (`Set.notMember` unusableTargets) targets
                   droppedHere = length targets - length keptTargets
                in case keptTargets of
-                    [] -> (acc, dropped + droppedHere)
-                    _ -> (entry {dependsOn = DependencyTargets (Just keptTargets)} : acc, dropped + droppedHere)
+                    [] -> (Nothing, droppedHere)
+                    _ -> (Just entry {dependsOn = mkDependencyTargets keptTargets}, droppedHere)
+
+mkDependencyTargets :: [TraceKey] -> DependencyTargets
+mkDependencyTargets targets = DependencyTargets {traces = targets}
 
 -- | Split any oversized single-source 'DependencyEntry' entries and group into
 -- batches each within 'maxDependencyEdgesPerBatch'.
@@ -388,13 +569,13 @@ splitDependencies :: Int -> [DependencyEntry] -> [[DependencyEntry]]
 splitDependencies maxEdges deps =
   packByWeight entryWeight maxEdges expanded
   where
-    entryWeight DependencyEntry {dependsOn = DependencyTargets {traces = mTs}} =
-      length (fromMaybe [] mTs)
+    entryWeight DependencyEntry {dependsOn} =
+      length (dependencyTargetKeys dependsOn)
     expanded =
       concatMap
-        ( \DependencyEntry {from, dependsOn = DependencyTargets {traces = mTs}} ->
+        ( \DependencyEntry {from, dependsOn} ->
             [ mkDependencyEntry from chunk
-            | chunk <- chunksOf maxEdges (fromMaybe [] mTs)
+            | chunk <- chunksOf maxEdges (dependencyTargetKeys dependsOn)
             ]
         )
         deps
@@ -403,25 +584,20 @@ mkDependencyEntry :: V3.DependencySource -> [TraceKey] -> DependencyEntry
 mkDependencyEntry from targets =
   DependencyEntry
     { from,
-      dependsOn =
-        DependencyTargets
-          { traces = nonEmptyList targets
-          }
+      dependsOn = mkDependencyTargets targets
     }
-  where
-    nonEmptyList [] = Nothing
-    nonEmptyList xs = Just xs
 
 packByWeight :: (a -> Int) -> Int -> [a] -> [[a]]
-packByWeight _ _ [] = []
-packByWeight weight maxWeight items = go [] 0 items
+packByWeight weight maxWeight items =
+  map reverse . reverse . snd $ foldl' place (0 :: Int, []) items
   where
-    go acc _ [] = [reverse acc | not (null acc)]
-    go acc current (x : xs)
-      | current + w > maxWeight && not (null acc) = reverse acc : go [x] w xs
-      | otherwise = go (x : acc) (current + w) xs
-      where
-        w = weight x
+    place (currentWeight, chunks) item =
+      let itemWeight = weight item
+       in case chunks of
+            chunk : rest
+              | currentWeight + itemWeight <= maxWeight ->
+                  (currentWeight + itemWeight, (item : chunk) : rest)
+            _ -> (itemWeight, [item] : chunks)
 
 -- | Plan publish batches in safe topological order: trace batches are always
 -- sent before dependency batches so edges never arrive before their traces.
@@ -444,12 +620,117 @@ planPublishBatches traces deps =
     traceChunks = chunksOf (fromIntegral maxBuildTracesPerBatch) traces
     depChunks = splitDependencies (fromIntegral maxDependencyEdgesPerBatch) deps
 
--- | Publish missing build traces and dependency edges for a 'ResolvedChain'.
--- Respects server capabilities:
+-- | Publish a planned sequence of batches, pruning dependencies against
+-- accumulated rejected/unusable trace sets and stopping immediately after a
+-- batch reports an error.
+publishSequentially ::
+  (BuildTraceBatch -> IO BatchOutcome) ->
+  PublishProgress ->
+  [([Trace], [DependencyEntry])] ->
+  IO PublishProgress
+publishSequentially publishBatch initialProgress batches =
+  either identity identity <$> runExceptT (foldM step initialProgress batches)
+  where
+    step progress (traces, deps) = do
+      let (prunedDeps, pruneWarnings) =
+            pruneDependenciesForUnstoredTraces
+              (ppRejectedSources progress)
+              (ppUnusableTargets progress)
+              deps
+          progressWithPrune =
+            progress {ppReport = ppReport progress <> mkPublishOutcomeReport [] [] pruneWarnings}
+      if null traces && null prunedDeps
+        then pure progressWithPrune
+        else do
+          outcome <-
+            case makeBuildTraceBatchWithDeps traces prunedDeps of
+              Left errs ->
+                pure $
+                  mkBatchOutcome
+                    PublishProgress
+                      { ppReport =
+                          mkPublishOutcomeReport
+                            ["Invalid build trace batch: " <> T.intercalate "; " (map renderBatchError (toList errs))]
+                            []
+                            [],
+                        ppRejectedSources = Set.empty,
+                        ppUnusableTargets = Set.empty
+                      }
+              Right batch -> liftIO (publishBatch batch)
+          let next = progressWithPrune <> boProgress outcome
+          case boStatus outcome of
+            BatchContinue -> pure next
+            BatchHalt -> throwE next
+
+usableAuthToken :: Maybe Token -> Maybe Token
+usableAuthToken mToken =
+  case mToken of
+    Just token | token /= Token "" -> Just token
+    _ -> Nothing
+
+-- | Publish missing build traces and dependency edges for a 'ResolvedChain'
+-- using typed context and configuration.
 --
--- * If @publish-build-traces@ is absent, does nothing.
--- * If @build-trace-dependencies@ is present, queries @\/build-traces\/missing@
---   first and sends @dependencies@ after publishing missing traces.
+-- Respects server capabilities: if @publish-build-traces@ is absent, it does
+-- nothing. Otherwise, it queries @\/build-traces\/missing@ first and sends
+-- @dependencies@ after publishing missing traces.
+publishResolvedChainTyped :: PublishContext -> ResolvedChain -> IO PublishOutcomeReport
+publishResolvedChainTyped ctx chain
+  | not (Capabilities.hasCapability Capabilities.publishBuildTraces caps) = pure emptyPublishOutcomeReport
+  | not (Graph.resolvedChainHasWork chain) = pure emptyPublishOutcomeReport
+  | otherwise =
+      case usableAuthToken (pcAuthToken cfg) of
+        Nothing ->
+          pure $
+            mkPublishOutcomeReport
+              ["Publishing build traces requires an auth token (CACHIX_AUTH_TOKEN or 'cachix authtoken'), even for self-signed caches."]
+              []
+              []
+        Just token -> do
+          let allKeys = Map.keys (rcTraces chain)
+          eMissing <-
+            queryMissingBuildTraces (pctxClientEnv ctx) token (renderCacheName (pcCacheName cfg)) allKeys
+          case eMissing of
+            Left fatalReport ->
+              pure (normalizePublishOutcomeReport fatalReport)
+            Right (missingKeys, missingReport) -> do
+              let signerKeyName =
+                    mSigningKey
+                      >>= resolveSigningKeyNameFromEntries
+                        (renderCacheName (pcCacheName cfg))
+                        (renderDomain (pcDomain cfg))
+                        (pcPublicKeys cfg)
+                  wireTrace bt@(BuildTrace (BuildTraceKey d o) (BuildTraceValue out sigs)) =
+                    let mLocalSig = join (signBuildTrace <$> signerKeyName <*> mSigningKey <*> pure bt)
+                        selectedSigs = selectTraceSignaturesFromEntries (pcPublicKeys cfg) mLocalSig sigs
+                     in Trace (TraceKey d o) (TraceValue out selectedSigs)
+                  missingTraces =
+                    [ wireTrace bt
+                    | (tk, bt) <- Map.toAscList (rcTraces chain),
+                      Set.member tk missingKeys
+                    ]
+                  allDeps =
+                    [ mkDependencyEntry src (Set.toAscList ds)
+                    | (src, ds) <- Map.toAscList (rcDependencies chain)
+                    ]
+                  batches = planPublishBatches missingTraces allDeps
+              finalProgress <-
+                publishSequentially
+                  ( publishBuildTraceBatchDetailed
+                      (pctxClientEnv ctx)
+                      token
+                      (renderCacheName (pcCacheName cfg))
+                  )
+                  (emptyPublishProgress {ppReport = missingReport})
+                  batches
+              pure (normalizePublishOutcomeReport (ppReport finalProgress))
+  where
+    cfg = pctxConfig ctx
+    caps = pctxCapabilities ctx
+    mSigningKey = pctxSigningKey ctx
+
+-- | Compatibility wrapper for callers that still pass positional arguments.
+-- New callers should use 'publishResolvedChainTyped' with 'PublishContext'.
 publishResolvedChain ::
   ClientEnv ->
   Token ->
@@ -462,76 +743,18 @@ publishResolvedChain ::
   Capabilities ->
   ResolvedChain ->
   IO PublishOutcomeReport
-publishResolvedChain clientEnv token cacheName domain publicKeys mSigningKey caps chain
-  | not (Capabilities.hasCapability Capabilities.publishBuildTraces caps) = pure emptyPublishOutcomeReport
-  | Map.null (rcTraces chain) && Map.null (rcDependencies chain) = pure emptyPublishOutcomeReport
-  | token == Token "" =
-      pure $
-        PublishOutcomeReport
-          ["Publishing build traces requires an auth token (CACHIX_AUTH_TOKEN or 'cachix authtoken'), even for self-signed caches."]
-          []
-          []
-  | otherwise = do
-      let supportsDeps = Capabilities.hasCapability Capabilities.buildTraceDependencies caps
-          allKeys = Map.keys (rcTraces chain)
-      eMissing <-
-        if supportsDeps
-          then queryMissingBuildTraces clientEnv token cacheName allKeys
-          else pure (Right (Set.fromList allKeys, emptyPublishOutcomeReport))
-      case eMissing of
-        Left fatalReport ->
-          pure
-            fatalReport
-              { porErrors = ordNub (porErrors fatalReport),
-                porServerWarnings = nub (porServerWarnings fatalReport),
-                porWarnings = ordNub (porWarnings fatalReport)
-              }
-        Right (missingKeys, missingReport) -> do
-          let signerKeyName = mSigningKey >>= resolveSigningKeyName cacheName domain publicKeys
-              wireTrace bt@(BuildTrace (BuildTraceKey d o) (BuildTraceValue out sigs)) =
-                let mLocalSig = join (signBuildTrace <$> signerKeyName <*> mSigningKey <*> pure bt)
-                    selectedSigs = selectTraceSignatures publicKeys mLocalSig sigs
-                 in Trace (TraceKey d o) (TraceValue out selectedSigs)
-              missingTraces =
-                [ wireTrace bt
-                | (tk, bt) <- Map.toAscList (rcTraces chain),
-                  Set.member tk missingKeys
-                ]
-              allDeps =
-                if supportsDeps
-                  then
-                    [ mkDependencyEntry src (Set.toAscList ds)
-                    | (src, ds) <- Map.toAscList (rcDependencies chain)
-                    ]
-                  else []
-              batches = planPublishBatches missingTraces allDeps
-          combined <- publishSequentially missingReport Set.empty Set.empty batches
-          pure
-            PublishOutcomeReport
-              { porErrors = ordNub (porErrors combined),
-                porServerWarnings = nub (porServerWarnings combined),
-                porWarnings = ordNub (porWarnings combined)
-              }
-  where
-    publishSequentially acc _ _ [] = pure acc
-    publishSequentially acc rejSources badTargets ((ts, ds) : rest) = do
-      let (prunedDeps, pruneWarns) = pruneDependenciesForUnstoredTraces rejSources badTargets ds
-          accWithPrune = acc <> PublishOutcomeReport [] [] pruneWarns
-      if null ts && null prunedDeps
-        then publishSequentially accWithPrune rejSources badTargets rest
-        else do
-          outcome <- case makeBuildTraceBatchWithDeps ts prunedDeps of
-            Left errs ->
-              pure $
-                BatchPublishOutcome
-                  (PublishOutcomeReport ["Invalid build trace batch: " <> T.intercalate "; " (map renderBatchError (toList errs))] [] [])
-                  Set.empty
-                  Set.empty
-            Right batch ->
-              publishBuildTraceBatchDetailed clientEnv token cacheName batch
-          let acc' = accWithPrune <> bpoReport outcome
-              rejSources' = rejSources <> bpoRejectedSources outcome
-              badTargets' = badTargets <> bpoUnusableTargets outcome
-          if null (porErrors (bpoReport outcome))
-            then publishSequentially acc' rejSources' badTargets' rest
-            else pure acc'
+publishResolvedChain clientEnv token cacheName domain publicKeys mSigningKey caps chain =
+  publishResolvedChainTyped
+    PublishContext
+      { pctxClientEnv = clientEnv,
+        pctxConfig =
+          PublishConfig
+            { pcCacheName = CacheName cacheName,
+              pcDomain = Domain domain,
+              pcPublicKeys = parsePublicKeyEntries publicKeys,
+              pcAuthToken = usableAuthToken (Just token)
+            },
+        pctxSigningKey = mSigningKey,
+        pctxCapabilities = caps
+      }
+    chain

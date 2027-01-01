@@ -9,20 +9,33 @@ module Cachix.Client.BuildTrace.Graph
     DrvInputNode (..),
     DrvSummary (..),
     ResolvedInputSrc (..),
+    ResolvedInputDeriver (..),
     DrvOutputSelection (..),
+    PushArg (..),
+    PushSpec (..),
     PushTarget (..),
     ResolvedPushTarget (..),
     GraphRoot (..),
     parsePushTarget,
+    parsePushArg,
     renderDrvOutputSelection,
     renderResolvedPushTarget,
+    renderResolvedPushSpec,
     buildInputTree,
     encodeInputRef,
     parseInputRef,
     isCaRelevantSummary,
 
     -- * Resolved chain & warnings
+    StoreObjectRef (..),
+    StoreDrvRef (..),
+    renderStoreObjectRef,
+    renderStoreDrvRef,
+    RootWitness (..),
     ResolvedChain (..),
+    resolvedChainHasWork,
+    rcOutputPaths,
+    rcCaDrvInputs,
     emptyResolvedChain,
     combineResolvedChains,
     pruneChainToOutputs,
@@ -30,6 +43,10 @@ module Cachix.Client.BuildTrace.Graph
     renderResolveWarning,
 
     -- * Effect-polymorphic resolution core
+    CaSupport (..),
+    DrvResolution (..),
+    classifyDrv,
+    OutputFilter (..),
     ResolveEnv (..),
     resolveGraphM,
     resolveGraphWithRootsM,
@@ -51,6 +68,7 @@ import Cachix.Nix.StorePath
     renderDerivationBasename,
     renderOutputName,
   )
+import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
 import Control.Monad.Trans.State.Strict (StateT, modify', runStateT)
 import Data.List (partition)
 import Data.Map.Strict qualified as Map
@@ -104,11 +122,15 @@ data DrvSummary = DrvSummary
 -- | Metadata recovered for one @inputSrc@ of an already-resolved derivation.
 data ResolvedInputSrc = ResolvedInputSrc
   { risOutPath :: Basename,
-    risDeriver :: Maybe DerivationBasename,
-    -- | Set when a deriver was recorded in Nix's DB, the input is CA, and the
-    -- @.drv@ is absent from the store.
-    risAbsentDeriver :: Maybe DerivationBasename
+    risDeriverInfo :: ResolvedInputDeriver
   }
+  deriving stock (Eq, Show)
+
+data ResolvedInputDeriver
+  = InputDeriverPresent DerivationBasename
+  | InputDeriverAbsentCa DerivationBasename
+  | InputDeriverNone
+  | InputDeriverLookupFailed Text
   deriving stock (Eq, Show)
 
 -- | Build the nested 'DrvInputNode' map from a flat list of 'InputRef's.
@@ -151,6 +173,14 @@ data DrvOutputSelection
   = SelectAllOutputs
   | SelectNamedOutputs (NonEmpty OutputName)
   deriving stock (Eq, Ord, Show, Generic)
+
+-- | Raw push argument from the CLI or daemon protocol.
+newtype PushArg = PushArg {unPushArg :: FilePath}
+  deriving stock (Eq, Ord, Show)
+
+-- | Canonical protocol push specification rendered from a resolved target.
+newtype PushSpec = PushSpec {unPushSpec :: FilePath}
+  deriving stock (Eq, Ord, Show)
 
 -- | A parsed CLI or daemon push argument before store symlink resolution.
 data PushTarget
@@ -217,35 +247,73 @@ renderDrvOutputSelection = \case
   SelectAllOutputs -> "*"
   SelectNamedOutputs outs -> T.intercalate "," (map renderOutputName (toList outs))
 
+-- | Parse a raw push argument into an explicit 'PushTarget'.
+parsePushArg :: PushArg -> Either Text PushTarget
+parsePushArg (PushArg fp) = parsePushTarget fp
+
 -- | Render a 'ResolvedPushTarget' back into its canonical CLI/protocol string.
 renderResolvedPushTarget :: ResolvedPushTarget -> FilePath
-renderResolvedPushTarget = \case
-  ResolvedOutputPath fp _ -> fp
-  ResolvedBareDrv fp _ -> fp
-  ResolvedDrvOutputs fp _ sel -> fp <> "^" <> toS (renderDrvOutputSelection sel)
+renderResolvedPushTarget = unPushSpec . renderResolvedPushSpec
+
+renderResolvedPushSpec :: ResolvedPushTarget -> PushSpec
+renderResolvedPushSpec = \case
+  ResolvedOutputPath fp _ -> PushSpec fp
+  ResolvedBareDrv fp _ -> PushSpec fp
+  ResolvedDrvOutputs fp _ sel -> PushSpec (fp <> "^" <> toS (renderDrvOutputSelection sel))
+
+-- | Typed store references used in chains and warnings.
+data StoreObjectRef = StoreObjectRef
+  { sorStoreDir :: Text,
+    sorBasename :: Basename
+  }
+  deriving stock (Eq, Ord, Show)
+
+data StoreDrvRef = StoreDrvRef
+  { sdrStoreDir :: Text,
+    sdrDerivation :: DerivationBasename
+  }
+  deriving stock (Eq, Ord, Show)
+
+renderStoreObjectRef :: StoreObjectRef -> FilePath
+renderStoreObjectRef StoreObjectRef {..} =
+  toS (sorStoreDir <> "/" <> renderBasename sorBasename)
+
+renderStoreDrvRef :: StoreDrvRef -> FilePath
+renderStoreDrvRef StoreDrvRef {..} =
+  toS (sdrStoreDir <> "/" <> renderDerivationBasename sdrDerivation)
 
 -- | Structured warnings emitted while resolving a derivation graph.
 data ResolveWarning
   = InvalidDerivationPath FilePath
-  | DerivationLoadFailed FilePath Text
-  | DerivationResolveFailed FilePath Text
-  | UnknownDerivationOutput FilePath OutputName
+  | InvalidPushTarget FilePath Text
+  | DerivationLoadFailed StoreDrvRef Text
+  | DerivationResolveFailed StoreDrvRef Text
+  | DerivationOutputUnrealized StoreDrvRef OutputName
+  | OutputPathLoadFailed StoreObjectRef Text
+  | UnknownDerivationOutput StoreDrvRef OutputName
   | BuildTraceQueryFailed BuildTraceKey Text
-  | MissingLocalDeriver FilePath
-  | AbsentLocalDeriver FilePath FilePath
-  | CaFeatureDisabled FilePath
+  | MissingLocalDeriver StoreObjectRef
+  | AbsentLocalDeriver StoreObjectRef DerivationBasename
+  | LocalDeriverLookupFailed StoreObjectRef Text
+  | CaFeatureDisabled StoreDrvRef
   deriving stock (Eq, Show)
 
 renderResolveWarning :: ResolveWarning -> Text
 renderResolveWarning = \case
   InvalidDerivationPath fp ->
     "Skipping invalid derivation path: " <> toS fp
-  DerivationLoadFailed fp err ->
+  InvalidPushTarget fp err ->
     toS fp <> ": " <> err
-  DerivationResolveFailed fp err ->
-    toS fp <> ": " <> err
-  UnknownDerivationOutput fp out ->
-    toS fp <> ": derivation has no output named '" <> renderOutputName out <> "'"
+  DerivationLoadFailed drvRef err ->
+    toS (renderStoreDrvRef drvRef) <> ": " <> err
+  DerivationResolveFailed drvRef err ->
+    toS (renderStoreDrvRef drvRef) <> ": " <> err
+  DerivationOutputUnrealized drvRef out ->
+    toS (renderStoreDrvRef drvRef) <> ": output '" <> renderOutputName out <> "' is not realized locally"
+  OutputPathLoadFailed outRef err ->
+    toS (renderStoreObjectRef outRef) <> ": " <> err
+  UnknownDerivationOutput drvRef out ->
+    toS (renderStoreDrvRef drvRef) <> ": derivation has no output named '" <> renderOutputName out <> "'"
   BuildTraceQueryFailed (BuildTraceKey drv out) err ->
     "Failed to query local build trace for "
       <> renderDerivationBasename drv
@@ -253,30 +321,87 @@ renderResolveWarning = \case
       <> renderOutputName out
       <> ": "
       <> err
-  MissingLocalDeriver fp ->
-    toS fp <> ": no local deriver recorded; transitive build-time traces require the .drv"
-  AbsentLocalDeriver fp drvFp ->
-    toS fp <> ": deriver " <> toS drvFp <> " is absent locally; transitive build-time traces require the .drv"
-  CaFeatureDisabled fp ->
-    toS fp <> ": CA derivation found, but Nix is configured without 'ca-derivations'; enable it in nix.conf or NIX_CONFIG to publish build traces"
+  MissingLocalDeriver outRef ->
+    toS (renderStoreObjectRef outRef) <> ": no local deriver recorded; transitive build-time traces require the .drv"
+  AbsentLocalDeriver outRef drv ->
+    toS (renderStoreObjectRef outRef)
+      <> ": deriver "
+      <> toS (renderStoreDrvRef (StoreDrvRef (sorStoreDir outRef) drv))
+      <> " is absent locally; transitive build-time traces require the .drv"
+  LocalDeriverLookupFailed outRef err ->
+    toS (renderStoreObjectRef outRef) <> ": failed to inspect local deriver: " <> err
+  CaFeatureDisabled drvRef ->
+    toS (renderStoreDrvRef drvRef)
+      <> ": Content-addressed derivation found, but Nix is configured without 'ca-derivations'.\n"
+      <> "Add this to nix.conf or NIX_CONFIG:\n"
+      <> "  extra-experimental-features = ca-derivations dynamic-derivations"
+
+-- | Per-root witness recording which trace keys and output-to-trace edges make
+-- that root CA-relevant. Preserved through chain combination and pruning so
+-- 'rcCaDrvInputs' can be recomputed from surviving state.
+data RootWitness = RootWitness
+  { rwTraceKeys :: Set TraceKey,
+    rwOutputDeps :: Set Basename
+  }
+  deriving stock (Eq, Show)
+
+instance Semigroup RootWitness where
+  RootWitness a b <> RootWitness c d = RootWitness (Set.union a c) (Set.union b d)
+
+instance Monoid RootWitness where
+  mempty = RootWitness Set.empty Set.empty
 
 -- | Resolved build traces, 1-hop dependency edges (from traces and deferred-IA
 -- outputs to build traces), and top-level outputs.
 data ResolvedChain = ResolvedChain
   { rcTraces :: Map TraceKey BuildTrace,
     rcDependencies :: Map DependencySource (Set TraceKey),
-    -- | Realized outputs for root derivations that have CA traces or CA
-    -- dependencies (used to upload runtime closures for CA @.drv@ inputs).
-    rcOutputPaths :: [FilePath],
-    -- | Root derivations that resolved to CA traces or CA dependencies.
-    rcCaDrvInputs :: Set DerivationBasename,
-    rcRootKeys :: [TraceKey],
+    rcOutputs :: Set StoreObjectRef,
+    rcRootWitnesses :: Map DerivationBasename RootWitness,
+    rcRootKeys :: Set TraceKey,
     rcWarnings :: [ResolveWarning]
   }
   deriving stock (Eq, Show)
 
+-- | Whether a resolved chain has traces or dependency edges worth publishing.
+resolvedChainHasWork :: ResolvedChain -> Bool
+resolvedChainHasWork chain =
+  not (Map.null (rcTraces chain))
+    || not (Map.null (rcDependencies chain))
+
+-- | Realized outputs for root derivations that have CA traces or CA
+-- dependencies (used to upload runtime closures for CA @.drv@ inputs).
+rcOutputPaths :: ResolvedChain -> [FilePath]
+rcOutputPaths chain =
+  Set.toAscList (Set.map renderStoreObjectRef (rcOutputs chain))
+
+-- | Root derivations that resolved to surviving CA traces or CA dependencies.
+rcCaDrvInputs :: ResolvedChain -> Set DerivationBasename
+rcCaDrvInputs chain =
+  Set.fromList
+    [ drv
+    | (drv, witness) <- Map.toList (rcRootWitnesses chain),
+      witnessIsCaRelevant chain witness
+    ]
+
+witnessIsCaRelevant :: ResolvedChain -> RootWitness -> Bool
+witnessIsCaRelevant chain RootWitness {..} =
+  any (`Map.member` rcTraces chain) (Set.toList rwTraceKeys)
+    || any hasSurvivingOutputDeps (Set.toList rwOutputDeps)
+  where
+    hasSurvivingOutputDeps b =
+      maybe False (not . Set.null) (Map.lookup (SourceOutput b) (rcDependencies chain))
+
 emptyResolvedChain :: ResolvedChain
-emptyResolvedChain = ResolvedChain Map.empty Map.empty [] Set.empty [] []
+emptyResolvedChain =
+  ResolvedChain
+    { rcTraces = Map.empty,
+      rcDependencies = Map.empty,
+      rcOutputs = Set.empty,
+      rcRootWitnesses = Map.empty,
+      rcRootKeys = Set.empty,
+      rcWarnings = []
+    }
 
 -- | Merge multiple resolved chains into one.
 combineResolvedChains :: [ResolvedChain] -> ResolvedChain
@@ -284,9 +409,9 @@ combineResolvedChains chains =
   ResolvedChain
     { rcTraces = Map.unions (map rcTraces chains),
       rcDependencies = Map.unionsWith Set.union (map rcDependencies chains),
-      rcOutputPaths = ordNub (concatMap rcOutputPaths chains),
-      rcCaDrvInputs = Set.unions (map rcCaDrvInputs chains),
-      rcRootKeys = ordNub (concatMap rcRootKeys chains),
+      rcOutputs = Set.unions (map rcOutputs chains),
+      rcRootWitnesses = Map.unionsWith (<>) (map rcRootWitnesses chains),
+      rcRootKeys = Set.unions (map rcRootKeys chains),
       rcWarnings = concatMap rcWarnings chains
     }
 
@@ -295,11 +420,12 @@ combineResolvedChains chains =
 pruneChainToOutputs :: Set Basename -> ResolvedChain -> ResolvedChain
 pruneChainToOutputs validOutputs chain =
   let keptRootKeys =
-        [ tk
-        | tk <- rcRootKeys chain,
-          Just bt <- [Map.lookup tk (rcTraces chain)],
-          Set.member (outPath (value bt)) validOutputs
-        ]
+        Set.filter
+          ( \tk -> case Map.lookup tk (rcTraces chain) of
+              Just bt -> Set.member (outPath (value bt)) validOutputs
+              Nothing -> False
+          )
+          (rcRootKeys chain)
       keptOutputSources =
         Map.filterWithKey
           ( \src _ -> case src of
@@ -308,7 +434,7 @@ pruneChainToOutputs validOutputs chain =
           )
           (rcDependencies chain)
       initialSeeds =
-        Set.fromList keptRootKeys <> Set.unions (Map.elems keptOutputSources)
+        keptRootKeys <> Set.unions (Map.elems keptOutputSources)
       reachableTraces = reach initialSeeds Set.empty
       keptTraces = Map.restrictKeys (rcTraces chain) reachableTraces
       keptTraceDeps =
@@ -328,15 +454,12 @@ pruneChainToOutputs validOutputs chain =
                in if Set.null kept then Nothing else Just kept
           )
           keptOutputSources
-      keptOutPaths =
-        [ fp
-        | fp <- rcOutputPaths chain,
-          maybe False (`Set.member` validOutputs) (parseBasename (toS (takeFileName fp)))
-        ]
+      keptOutputs =
+        Set.filter (\ref -> Set.member (sorBasename ref) validOutputs) (rcOutputs chain)
    in chain
         { rcTraces = keptTraces,
           rcDependencies = Map.unionWith Set.union keptTraceDeps keptOutputDeps,
-          rcOutputPaths = keptOutPaths,
+          rcOutputs = keptOutputs,
           rcRootKeys = keptRootKeys
         }
   where
@@ -352,11 +475,48 @@ pruneChainToOutputs validOutputs chain =
                   ]
            in reach (Set.difference nextFrontier visited') visited'
 
+data CaSupport
+  = CaSupported
+  | CaDisabled
+  deriving stock (Eq, Show)
+
+data OutputFilter
+  = AcceptAllOutputs
+  | AcceptOutputs (Set Basename)
+  deriving stock (Eq, Show)
+
+acceptOutput :: OutputFilter -> Basename -> Bool
+acceptOutput AcceptAllOutputs _ = True
+acceptOutput (AcceptOutputs wanted) base = Set.member base wanted
+
+data DrvResolution
+  = DrvResolutionImpure
+  | DrvResolutionNeedsInputs
+  | DrvResolutionLeafFloating
+  | DrvResolutionLeafDeferred
+  | DrvResolutionLeafStatic
+  | DrvResolutionStatic
+  deriving stock (Eq, Show)
+
+classifyDrv :: DrvSummary -> DrvResolution
+classifyDrv summary
+  | OutImpure `elem` kinds = DrvResolutionImpure
+  | hasDynamic || (hasInputs && (hasFloating || hasDeferred)) = DrvResolutionNeedsInputs
+  | not hasInputs && hasFloating = DrvResolutionLeafFloating
+  | not hasInputs && hasDeferred = DrvResolutionLeafDeferred
+  | not hasInputs = DrvResolutionLeafStatic
+  | otherwise = DrvResolutionStatic
+  where
+    kinds = Map.elems (dsOutputs summary)
+    hasFloating = OutCAFloating `elem` kinds
+    hasDeferred = OutDeferred `elem` kinds
+    hasInputs = not (Map.null (dsInputDrvs summary))
+    hasDynamic = not (all (Map.null . dinChildren) (Map.elems (dsInputDrvs summary)))
+
 -- | Callbacks supplied by the IO edge (or pure maps in unit tests).
 data ResolveEnv m = ResolveEnv
   { envStoreDir :: Text,
-    -- | Whether @ca-derivations@ is enabled for querying local build traces.
-    envCaEnabled :: Bool,
+    envCaSupport :: CaSupport,
     -- | Read a derivation summary via @libnixstore@.
     envReadDrv :: DerivationBasename -> m (Either Text DrvSummary),
     -- | Resolve a derivation using Nix's own @tryResolve@ + @computeStorePath@.
@@ -380,15 +540,80 @@ data ResolvedDrvInfo = ResolvedDrvInfo
     rdiChildDeps :: Set TraceKey
   }
 
+data TraceMemo
+  = TraceMemoFound BuildTraceValue
+  | TraceMemoAbsent
+  | TraceMemoFailed Text
+  deriving stock (Eq, Show)
+
+data WarningLatch = WarningLatchCaFeatureDisabled
+  deriving stock (Eq, Ord, Show)
+
+newtype WarningLog = WarningLog {unWarningLog :: [ResolveWarning]}
+  deriving stock (Eq, Show)
+
+prependWarning :: ResolveWarning -> WarningLog -> WarningLog
+prependWarning warning (WarningLog warnings) = WarningLog (warning : warnings)
+
+warningLogToList :: WarningLog -> [ResolveWarning]
+warningLogToList (WarningLog warnings) = reverse warnings
+
 data GraphState = GraphState
-  { gsDrvMemo :: Map DerivationBasename (Maybe ResolvedDrvInfo),
+  { gsDrvMemo :: Map DerivationBasename ResolvedDrvInfo,
     gsVisiting :: Set DerivationBasename,
-    gsTraceCache :: Map TraceKey (Maybe BuildTraceValue),
+    gsTraceCache :: Map TraceKey TraceMemo,
     gsTraces :: Map TraceKey BuildTrace,
     gsDeps :: Map DependencySource (Set TraceKey),
-    gsWarnings :: [ResolveWarning],
-    gsWarnedCaDisabled :: Bool
+    gsWarnings :: WarningLog,
+    gsWarningLatches :: Set WarningLatch
   }
+
+initGraphState :: GraphState
+initGraphState =
+  GraphState
+    { gsDrvMemo = Map.empty,
+      gsVisiting = Set.empty,
+      gsTraceCache = Map.empty,
+      gsTraces = Map.empty,
+      gsDeps = Map.empty,
+      gsWarnings = WarningLog [],
+      gsWarningLatches = Set.empty
+    }
+
+data RootResult = RootResult
+  { rrRoot :: GraphRoot,
+    rrKeys :: Set TraceKey,
+    rrOutPaths :: Set StoreObjectRef,
+    rrResolvedBases :: Set Basename,
+    rrWitness :: RootWitness
+  }
+  deriving stock (Eq, Show)
+
+type ResolveM m = ExceptT ResolveFailure (StateT GraphState m)
+
+data ResolveFailure
+  = ResolveFailureOutputUnavailable DerivationBasename OutputName
+  | ResolveFailureTraceQuery BuildTraceKey Text
+  | ResolveFailureDynamicOutputNotDerivation DerivationBasename OutputName Basename
+  | ResolveFailureDependencyUnresolved DerivationBasename
+  deriving stock (Eq, Show)
+
+data DrvOutputResult
+  = DrvOutputResolved Basename (Set TraceKey)
+  | DrvOutputMissing
+  | DrvOutputFailed ResolveFailure
+  deriving stock (Eq, Show)
+
+data RootOutput
+  = RootOutputResolved OutputName Basename (Set TraceKey)
+  | RootOutputMissing OutputName
+  deriving stock (Eq, Show)
+
+data InputResolution = InputResolution
+  { irRefs :: Map InputRef Basename,
+    irDeps :: Set TraceKey
+  }
+  deriving stock (Eq, Show)
 
 -- | Effect-polymorphic bottom-up graph resolution.
 --
@@ -414,27 +639,34 @@ resolveGraphWithRootsM ::
   [GraphRoot] ->
   m ResolvedChain
 resolveGraphWithRootsM env roots = do
-  let initState = GraphState Map.empty Set.empty Map.empty Map.empty Map.empty [] False
-  (rootResults, finalState) <- runStateT (traverse resolveRoot roots) initState
-  let rootKeys = ordNub (concatMap rrKeys rootResults)
-      outPaths = ordNub (concatMap rrOutPaths rootResults)
-      caDrvs = Set.fromList [rootDrvBase root | (root, rr) <- zip roots rootResults, rrIsCaRelevant rr]
+  (rootResults, finalState) <- runStateT (traverse resolveRoot roots) initGraphState
+  let rootKeys = Set.unions (map rrKeys rootResults)
+      outPaths = Set.unions (map rrOutPaths rootResults)
+      rootWitnesses =
+        Map.fromListWith
+          (<>)
+          [ (rootDrvBase (rrRoot rr), rrWitness rr)
+          | rr <- rootResults
+          ]
       rootOutputs = Set.unions (map rrResolvedBases rootResults)
       rawChain =
         ResolvedChain
           { rcTraces = gsTraces finalState,
             rcDependencies = Map.filter (not . Set.null) (gsDeps finalState),
-            rcOutputPaths = outPaths,
-            rcCaDrvInputs = caDrvs,
+            rcOutputs = outPaths,
+            rcRootWitnesses = rootWitnesses,
             rcRootKeys = rootKeys,
-            rcWarnings = reverse (gsWarnings finalState)
+            rcWarnings = warningLogToList (gsWarnings finalState)
           }
   pure (pruneChainToOutputs rootOutputs rawChain)
   where
     storeDir = envStoreDir env
+    caSupported = case envCaSupport env of
+      CaSupported -> True
+      CaDisabled -> False
 
-    drvPathText :: DerivationBasename -> FilePath
-    drvPathText drv = toS (storeDir <> "/" <> renderDerivationBasename drv)
+    drvRefOf drv = StoreDrvRef storeDir drv
+    outRefOf base = StoreObjectRef storeDir base
 
     rootDrvBase :: GraphRoot -> DerivationBasename
     rootDrvBase = \case
@@ -445,79 +677,95 @@ resolveGraphWithRootsM env roots = do
     resolveRoot :: GraphRoot -> StateT GraphState m RootResult
     resolveRoot root = do
       let drvBase = rootDrvBase root
-          drvPath = drvPathText drvBase
       resolveDrvBase drvBase >>= \case
-        Nothing -> pure emptyRootResult
+        Nothing -> pure (emptyRootResult root)
         Just info -> do
           let available = dsOutputs (rdiSummary info)
+              drvRef = drvRefOf drvBase
           outResults <- case root of
             RootBareDrv _ ->
-              for (Map.keys available) $ \outName -> do
-                res <- resolveDrvOutput info outName
-                pure (outName, res)
+              for (Map.keys available) $ \outName ->
+                toRootOutput outName <$> resolveDrvOutput info outName
             RootExplicitDrv _ SelectAllOutputs ->
-              for (Map.keys available) $ \outName -> do
-                res <- resolveDrvOutput info outName
-                when (isNothing (fst res)) $
-                  addWarn (DerivationResolveFailed drvPath ("output '" <> renderOutputName outName <> "' is not realized locally"))
-                pure (outName, res)
+              for (Map.keys available) (resolveExplicitRootOutput info drvRef)
             RootExplicitDrv _ (SelectNamedOutputs wanted) -> do
               let (known, missing) = partition (`Map.member` available) (toList wanted)
-              for_ missing (addWarn . UnknownDerivationOutput drvPath)
-              for known $ \outName -> do
-                res <- resolveDrvOutput info outName
-                when (isNothing (fst res)) $
-                  addWarn (DerivationResolveFailed drvPath ("output '" <> renderOutputName outName <> "' is not realized locally"))
-                pure (outName, res)
+              for_ missing (addWarn . UnknownDerivationOutput drvRef)
+              for known (resolveExplicitRootOutput info drvRef)
             RootOutputDeriver _ targetOuts ->
               resolveRootOutputsMatchingPaths info targetOuts
           traces <- gets gsTraces
-          let keys =
-                [ tk
-                | (outName, (Just _, _)) <- outResults,
-                  let tk = TraceKey (rdiResolvedDrv info) outName,
-                  Map.member tk traces
+          let resolvedOutputs =
+                [ (outName, base, deps)
+                | RootOutputResolved outName base deps <- outResults
                 ]
-              resolvedBases = Set.fromList [b | (_, (Just b, _)) <- outResults]
-              hasAnyDeps = any (\(_, (mOut, effDeps)) -> isJust mOut && not (Set.null effDeps)) outResults
-              isCaRelevant = not (null keys) || hasAnyDeps
+              keys =
+                Set.fromList
+                  [ tk
+                  | (outName, _, _) <- resolvedOutputs,
+                    let tk = TraceKey (rdiResolvedDrv info) outName,
+                    Map.member tk traces
+                  ]
+              resolvedBases = Set.fromList [base | (_, base, _) <- resolvedOutputs]
+              outputDepBases =
+                Set.fromList
+                  [ base
+                  | (outName, base, deps) <- resolvedOutputs,
+                    let tk = TraceKey (rdiResolvedDrv info) outName,
+                    not (Map.member tk traces),
+                    not (Set.null deps)
+                  ]
+              isCaRelevant = not (Set.null keys) || not (Set.null outputDepBases)
               includeOutputPaths = case root of
                 RootExplicitDrv {} -> True
                 RootBareDrv {} -> isCaRelevant
                 RootOutputDeriver {} -> False
-              paths
+              outPaths
                 | includeOutputPaths =
-                    [ toS storeDir <> "/" <> toS (renderBasename b)
-                    | (_, (Just b, _)) <- outResults
-                    ]
-                | otherwise = []
+                    Set.fromList [outRefOf base | (_, base, _) <- resolvedOutputs]
+                | otherwise = Set.empty
           -- For top-level deferred-IA (or resolved-IA with CA inputs) outputs
           -- with no trace of their own, emit output-to-trace dependencies.
-          for_ outResults $ \(outName, (mOutBase, effDeps)) -> do
+          for_ resolvedOutputs $ \(outName, base, effDeps) -> do
             let tk = TraceKey (rdiResolvedDrv info) outName
             when (not (Map.member tk traces) && not (Set.null effDeps)) $
-              for_ mOutBase $ \outBase ->
-                addDeps (SourceOutput outBase) effDeps
+              addDeps (SourceOutput base) effDeps
           pure
             RootResult
-              { rrKeys = keys,
-                rrOutPaths = paths,
+              { rrRoot = root,
+                rrKeys = keys,
+                rrOutPaths = outPaths,
                 rrResolvedBases = resolvedBases,
-                rrIsCaRelevant = isCaRelevant
+                rrWitness = RootWitness keys outputDepBases
               }
 
+    toRootOutput outName = \case
+      DrvOutputResolved base deps -> RootOutputResolved outName base deps
+      DrvOutputMissing -> RootOutputMissing outName
+      DrvOutputFailed _ -> RootOutputMissing outName
+
+    resolveExplicitRootOutput info drvRef outName = do
+      result <- resolveDrvOutput info outName
+      case result of
+        DrvOutputResolved base deps ->
+          pure (RootOutputResolved outName base deps)
+        DrvOutputMissing -> do
+          addWarn (DerivationOutputUnrealized drvRef outName)
+          pure (RootOutputMissing outName)
+        DrvOutputFailed _ -> do
+          addWarn (DerivationOutputUnrealized drvRef outName)
+          pure (RootOutputMissing outName)
+
     -- Resolve and record only root outputs whose realized basename is in 'targetOuts'.
-    resolveRootOutputsMatchingPaths ::
-      ResolvedDrvInfo ->
-      Set Basename ->
-      StateT GraphState m [(OutputName, (Maybe Basename, Set TraceKey))]
     resolveRootOutputsMatchingPaths info targetOuts =
       catMaybes
         <$> for
           (Map.keys (dsOutputs (rdiSummary info)))
           ( \outName -> do
-              res@(mOut, _) <- resolveDrvOutputWhen (`Set.member` targetOuts) info outName
-              pure ((outName, res) <$ mOut)
+              result <- resolveDrvOutputWhen (AcceptOutputs targetOuts) info outName
+              pure $ case result of
+                DrvOutputResolved base deps -> Just (RootOutputResolved outName base deps)
+                _ -> Nothing
           )
 
     -- Resolve the derivation metadata and compute its resolved derivation
@@ -528,7 +776,7 @@ resolveGraphWithRootsM env roots = do
     resolveDrvBase drvBase = do
       memo <- gets gsDrvMemo
       case Map.lookup drvBase memo of
-        Just cached -> pure cached
+        Just cached -> pure (Just cached)
         Nothing -> do
           visiting <- gets gsVisiting
           if Set.member drvBase visiting
@@ -539,40 +787,44 @@ resolveGraphWithRootsM env roots = do
               modify' $ \st ->
                 st
                   { gsVisiting = Set.delete drvBase (gsVisiting st),
-                    gsDrvMemo = Map.insert drvBase result (gsDrvMemo st)
+                    gsDrvMemo =
+                      maybe
+                        (gsDrvMemo st)
+                        (\info -> Map.insert drvBase info (gsDrvMemo st))
+                        result
                   }
               pure result
 
     computeDrvBase :: DerivationBasename -> StateT GraphState m (Maybe ResolvedDrvInfo)
     computeDrvBase drvBase = do
-      let drvFp = drvPathText drvBase
+      let drvRef = drvRefOf drvBase
       loaded <- lift (envReadDrv env drvBase)
       case loaded of
         Left err -> do
-          addWarn (DerivationLoadFailed drvFp err)
+          addWarn (DerivationLoadFailed drvRef err)
           pure Nothing
-        Right summary
-          | hasImpureOutputs summary ->
-              pure Nothing
-          | needsResolution summary -> do
-              if not (envCaEnabled env)
+        Right summary ->
+          case classifyDrv summary of
+            DrvResolutionImpure -> pure Nothing
+            DrvResolutionNeedsInputs ->
+              if not caSupported
                 then do
-                  warnCaDisabledOnce drvFp
+                  warnCaDisabledOnce drvRef
                   pure Nothing
                 else do
-                  mInputs <- resolveInputDrvs (Map.toAscList (dsInputDrvs summary))
-                  case mInputs of
-                    Nothing ->
+                  eInputs <- runExceptT (resolveInputDrvs (Map.toAscList (dsInputDrvs summary)))
+                  case eInputs of
+                    Left _ ->
                       -- Abort cleanly rather than resolving with partial inputs.
                       pure Nothing
-                    Just (resolvedInputs, childDeps) -> do
-                      eRes <- lift (envResolveDrv env drvBase resolvedInputs)
+                    Right resolution -> do
+                      eRes <- lift (envResolveDrv env drvBase (irRefs resolution))
                       case eRes of
                         Left err -> do
-                          addWarn (DerivationResolveFailed drvFp err)
+                          addWarn (DerivationResolveFailed drvRef err)
                           pure Nothing
                         Right Nothing -> do
-                          addWarn (DerivationResolveFailed drvFp "could not resolve derivation inputs")
+                          addWarn (DerivationResolveFailed drvRef "could not resolve derivation inputs")
                           pure Nothing
                         Right (Just (resolvedDrv, detOuts)) ->
                           pure $
@@ -581,66 +833,59 @@ resolveGraphWithRootsM env roots = do
                                 { rdiSummary = summary,
                                   rdiResolvedDrv = resolvedDrv,
                                   rdiDetOuts = detOuts,
-                                  rdiChildDeps = childDeps
+                                  rdiChildDeps = irDeps resolution
                                 }
-          | Map.null (dsInputDrvs summary) -> do
-              -- Leaf or already-resolved derivation (no inputDrvs).
-              if hasFloatingOutputs summary && not (envCaEnabled env)
+            DrvResolutionLeafFloating ->
+              if not caSupported
                 then do
-                  warnCaDisabledOnce drvFp
+                  warnCaDisabledOnce drvRef
                   pure Nothing
                 else do
-                  childDeps <-
-                    if Set.null (dsInputSrcs summary) || not (envCaEnabled env)
-                      then pure Set.empty
-                      else resolveAlreadyResolvedInputs drvBase (dsInputSrcs summary)
-                  pure $
-                    Just
-                      ResolvedDrvInfo
-                        { rdiSummary = summary,
-                          rdiResolvedDrv = drvBase,
-                          rdiDetOuts = extractStaticOutputs (dsOutputs summary),
-                          rdiChildDeps = childDeps
-                        }
-          | otherwise ->
+                  childDeps <- resolveLeafInputDeps drvBase summary
+                  pure (Just (leafInfo drvBase summary childDeps))
+            DrvResolutionLeafDeferred -> do
+              childDeps <- resolveLeafInputDeps drvBase summary
+              pure (Just (leafInfo drvBase summary childDeps))
+            DrvResolutionLeafStatic -> do
+              childDeps <- resolveLeafInputDeps drvBase summary
+              pure (Just (leafInfo drvBase summary childDeps))
+            DrvResolutionStatic ->
               -- Static classic IA or FOD derivation with no dynamic inputs:
               -- output paths are already statically known and never need
               -- build-trace traversal.
-              pure $
-                Just
-                  ResolvedDrvInfo
-                    { rdiSummary = summary,
-                      rdiResolvedDrv = drvBase,
-                      rdiDetOuts = extractStaticOutputs (dsOutputs summary),
-                      rdiChildDeps = Set.empty
-                    }
+              pure (Just (leafInfo drvBase summary Set.empty))
+
+    resolveLeafInputDeps drvBase summary =
+      if Set.null (dsInputSrcs summary) || not caSupported
+        then pure Set.empty
+        else resolveAlreadyResolvedInputs drvBase (dsInputSrcs summary)
 
     -- Resolve a single requested output of an already-resolved derivation.
     -- Only floating-CA outputs query and record build traces.
     resolveDrvOutput ::
       ResolvedDrvInfo ->
       OutputName ->
-      StateT GraphState m (Maybe Basename, Set TraceKey)
-    resolveDrvOutput = resolveDrvOutputWhen (const True)
+      StateT GraphState m DrvOutputResult
+    resolveDrvOutput = resolveDrvOutputWhen AcceptAllOutputs
 
     resolveDrvOutputWhen ::
-      (Basename -> Bool) ->
+      OutputFilter ->
       ResolvedDrvInfo ->
       OutputName ->
-      StateT GraphState m (Maybe Basename, Set TraceKey)
-    resolveDrvOutputWhen acceptBase info outName =
+      StateT GraphState m DrvOutputResult
+    resolveDrvOutputWhen outputFilter info outName =
       case Map.lookup outName (dsOutputs (rdiSummary info)) of
         Just OutCAFloating -> do
           let btk = BuildTraceKey (rdiResolvedDrv info) outName
               tk = TraceKey (rdiResolvedDrv info) outName
-          mTraceVal <- lookupLocalTrace btk
-          case mTraceVal of
-            Just tv | acceptBase (outPath tv) -> do
-              recordTrace tk (BuildTrace btk tv)
-              addDeps (SourceTrace (rdiResolvedDrv info) outName) (rdiChildDeps info)
-              pure (Just (outPath tv), Set.singleton tk)
-            _ ->
-              pure (Nothing, Set.empty)
+          lookupLocalTrace btk >>= \case
+            Left failure -> pure (DrvOutputFailed failure)
+            Right (Just tv)
+              | acceptOutput outputFilter (outPath tv) -> do
+                  recordTrace tk (BuildTrace btk tv)
+                  addDeps (SourceTrace (rdiResolvedDrv info) outName) (rdiChildDeps info)
+                  pure (DrvOutputResolved (outPath tv) (Set.singleton tk))
+            Right _ -> pure DrvOutputMissing
         Just OutDeferred ->
           pure (matchDet (Map.lookup outName (rdiDetOuts info)))
         Just (OutInputAddressed staticBase) ->
@@ -648,12 +893,13 @@ resolveGraphWithRootsM env roots = do
         Just (OutCAFixed staticBase) ->
           pure (matchDet (Map.lookup outName (rdiDetOuts info) <|> Just staticBase))
         Just OutImpure ->
-          pure (Nothing, Set.empty)
+          pure DrvOutputMissing
         Nothing ->
-          pure (Nothing, Set.empty)
+          pure DrvOutputMissing
       where
-        matchDet (Just b) | acceptBase b = (Just b, rdiChildDeps info)
-        matchDet _ = (Nothing, Set.empty)
+        matchDet (Just b)
+          | acceptOutput outputFilter b = DrvOutputResolved b (rdiChildDeps info)
+        matchDet _ = DrvOutputMissing
 
     -- For an already-resolved derivation (no inputDrvs), recover build-time
     -- CA trace dependencies via inputSrcs -> deriver, matching only the
@@ -664,12 +910,18 @@ resolveGraphWithRootsM env roots = do
       StateT GraphState m (Set TraceKey)
     resolveAlreadyResolvedInputs parentDrv inputSrcs = do
       srcInfos <- lift (envLookupResolvedInputDrvs env parentDrv inputSrcs)
-      depSets <- for srcInfos $ \ResolvedInputSrc {..} -> do
-        for_ risAbsentDeriver $ \absentDrv ->
-          addWarn (AbsentLocalDeriver (toS (storeDir <> "/" <> renderBasename risOutPath)) (drvPathText absentDrv))
-        case risDeriver of
-          Nothing -> pure Set.empty
-          Just srcDrv -> resolveMatchingOutputsForPath srcDrv risOutPath
+      depSets <- for srcInfos $ \(ResolvedInputSrc outPath deriver) ->
+        let outRef = outRefOf outPath
+         in case deriver of
+              InputDeriverPresent srcDrv ->
+                resolveMatchingOutputsForPath srcDrv outPath
+              InputDeriverAbsentCa absentDrv -> do
+                addWarn (AbsentLocalDeriver outRef absentDrv)
+                pure Set.empty
+              InputDeriverNone -> pure Set.empty
+              InputDeriverLookupFailed err -> do
+                addWarn (LocalDeriverLookupFailed outRef err)
+                pure Set.empty
       pure (Set.unions depSets)
 
     resolveMatchingOutputsForPath ::
@@ -681,22 +933,23 @@ resolveGraphWithRootsM env roots = do
         Nothing -> pure Set.empty
         Just info -> do
           matches <- resolveRootOutputsMatchingPaths info (Set.singleton targetOut)
-          pure (Set.unions [effDeps | (_, (_, effDeps)) <- matches])
+          pure (Set.unions [deps | RootOutputResolved _ _ deps <- matches])
 
-    -- Resolve all inputDrvs of a derivation. Returns Nothing if any required
-    -- input fails to resolve to a concrete store path.
+    -- Resolve all inputDrvs of a derivation. Fails the current node if any
+    -- required input cannot resolve to a concrete store path.
     resolveInputDrvs ::
       [(DerivationBasename, DrvInputNode)] ->
-      StateT GraphState m (Maybe (Map InputRef Basename, Set TraceKey))
-    resolveInputDrvs = foldM step (Just (Map.empty, Set.empty))
+      ResolveM m InputResolution
+    resolveInputDrvs = foldM step (InputResolution Map.empty Set.empty)
       where
-        step Nothing _ = pure Nothing
-        step (Just acc) (depBase, node) = do
-          mDep <- resolveDrvBase depBase
-          case mDep of
-            Nothing -> pure Nothing
-            Just depInfo ->
-              resolveNodeOutputs depBase [] depInfo Set.empty node acc
+        step !acc (depBase, node) = do
+          eDep <- lift (resolveDrvBase depBase)
+          depInfo <-
+            maybe
+              (throwE (ResolveFailureDependencyUnresolved depBase))
+              pure
+              eDep
+          resolveNodeOutputs depBase [] depInfo Set.empty node acc
 
     -- Recursively resolves direct outputs and arbitrarily nested dynamic
     -- derivation children (DrvInputNode trees of any depth).
@@ -706,77 +959,84 @@ resolveGraphWithRootsM env roots = do
       ResolvedDrvInfo ->
       Set TraceKey ->
       DrvInputNode ->
-      (Map InputRef Basename, Set TraceKey) ->
-      StateT GraphState m (Maybe (Map InputRef Basename, Set TraceKey))
-    resolveNodeOutputs rootDrv chain drvInfo producerDeps node (refs0, deps0) = do
-      eDirect <-
-        foldM
-          ( \mAcc reqOut -> case mAcc of
-              Nothing -> pure Nothing
-              Just (rAcc, dAcc) -> do
-                (mOutBase, effDeps) <- resolveDrvOutput drvInfo reqOut
-                case mOutBase of
-                  Nothing -> pure Nothing
-                  Just outBase ->
-                    let ref = InputRef rootDrv chain reqOut
-                     in pure $ Just (Map.insert ref outBase rAcc, dAcc <> effDeps <> producerDeps)
-          )
-          (Just (refs0, deps0))
-          (Set.toAscList (dinOutputs node))
-      case eDirect of
-        Nothing -> pure Nothing
-        Just directAcc ->
-          foldM
-            ( \mAcc (outName, childNode) -> case mAcc of
-                Nothing -> pure Nothing
-                Just acc -> do
-                  (mDynOutBase, prodDeps) <- resolveDrvOutput drvInfo outName
-                  case mDynOutBase >>= parseDerivationBasename . renderBasename of
-                    Nothing -> pure Nothing
-                    Just dynDrvBase -> do
-                      let allProdDeps = producerDeps <> prodDeps
-                      mDynInfo <- resolveDrvBase dynDrvBase
-                      case mDynInfo of
-                        Nothing -> pure Nothing
-                        Just dynInfo -> do
-                          mChildRes <-
-                            resolveNodeOutputs
-                              rootDrv
-                              (chain <> [outName])
-                              dynInfo
-                              allProdDeps
-                              childNode
-                              acc
-                          when (isJust mChildRes) $ do
-                            -- Link each traced output of the dynamic derivation
-                            -- to its producer traces.
-                            traces <- gets gsTraces
-                            let requestedChildOuts =
-                                  Set.toAscList (dinOutputs childNode <> Map.keysSet (dinChildren childNode))
-                            for_ requestedChildOuts $ \childOut -> do
-                              let childTk = TraceKey (rdiResolvedDrv dynInfo) childOut
-                              when (Map.member childTk traces) $
-                                addDeps (SourceTrace (rdiResolvedDrv dynInfo) childOut) allProdDeps
-                          pure mChildRes
-            )
-            (Just directAcc)
-            (Map.toAscList (dinChildren node))
+      InputResolution ->
+      ResolveM m InputResolution
+    resolveNodeOutputs rootDrv chain drvInfo producerDeps node initial = do
+      directAcc <-
+        foldM resolveDirectOutput initial (Set.toAscList (dinOutputs node))
+      foldM resolveChild directAcc (Map.toAscList (dinChildren node))
+      where
+        requireResolvedOutput outName =
+          lift (resolveDrvOutput drvInfo outName) >>= \case
+            DrvOutputResolved base deps -> pure (base, deps)
+            DrvOutputMissing ->
+              throwE (ResolveFailureOutputUnavailable (rdiResolvedDrv drvInfo) outName)
+            DrvOutputFailed failure -> throwE failure
 
-    lookupLocalTrace :: BuildTraceKey -> StateT GraphState m (Maybe BuildTraceValue)
+        resolveDirectOutput acc reqOut = do
+          (outBase, effDeps) <- requireResolvedOutput reqOut
+          let ref = InputRef rootDrv chain reqOut
+          pure
+            InputResolution
+              { irRefs = Map.insert ref outBase (irRefs acc),
+                irDeps = irDeps acc <> effDeps <> producerDeps
+              }
+
+        resolveChild acc (outName, childNode) = do
+          (dynOutBase, prodDeps) <- requireResolvedOutput outName
+          dynDrvBase <-
+            maybe
+              ( throwE $
+                  ResolveFailureDynamicOutputNotDerivation
+                    (rdiResolvedDrv drvInfo)
+                    outName
+                    dynOutBase
+              )
+              pure
+              (parseDerivationBasename (renderBasename dynOutBase))
+          eDynInfo <- lift (resolveDrvBase dynDrvBase)
+          dynInfo <-
+            maybe
+              (throwE (ResolveFailureDependencyUnresolved dynDrvBase))
+              pure
+              eDynInfo
+          let allProdDeps = producerDeps <> prodDeps
+          childAcc <-
+            resolveNodeOutputs
+              rootDrv
+              (chain <> [outName])
+              dynInfo
+              allProdDeps
+              childNode
+              acc
+          lift $ do
+            traces <- gets gsTraces
+            let requestedChildOuts =
+                  Set.toAscList (dinOutputs childNode <> Map.keysSet (dinChildren childNode))
+            for_ requestedChildOuts $ \childOut -> do
+              let childTk = TraceKey (rdiResolvedDrv dynInfo) childOut
+              when (Map.member childTk traces) $
+                addDeps (SourceTrace (rdiResolvedDrv dynInfo) childOut) allProdDeps
+          pure childAcc
+
+    lookupLocalTrace :: BuildTraceKey -> StateT GraphState m (Either ResolveFailure (Maybe BuildTraceValue))
     lookupLocalTrace btk = do
       let tk = TraceKey (drvPath btk) (outputName btk)
       cache <- gets gsTraceCache
       case Map.lookup tk cache of
-        Just cached -> pure cached
-        Nothing -> do
-          mVal <-
-            lift (envLookupTrace env btk) >>= \case
-              Right v -> pure v
-              Left err -> do
-                addWarn (BuildTraceQueryFailed btk err)
-                pure Nothing
-          modify' $ \st -> st {gsTraceCache = Map.insert tk mVal (gsTraceCache st)}
-          pure mVal
+        Just (TraceMemoFound tv) -> pure (Right (Just tv))
+        Just TraceMemoAbsent -> pure (Right Nothing)
+        Just (TraceMemoFailed err) -> pure (Left (ResolveFailureTraceQuery btk err))
+        Nothing ->
+          lift (envLookupTrace env btk) >>= \case
+            Right mVal -> do
+              let memo = maybe TraceMemoAbsent TraceMemoFound mVal
+              modify' $ \st -> st {gsTraceCache = Map.insert tk memo (gsTraceCache st)}
+              pure (Right mVal)
+            Left err -> do
+              addWarn (BuildTraceQueryFailed btk err)
+              modify' $ \st -> st {gsTraceCache = Map.insert tk (TraceMemoFailed err) (gsTraceCache st)}
+              pure (Left (ResolveFailureTraceQuery btk err))
 
     recordTrace tk bt =
       modify' $ \st -> st {gsTraces = Map.insert tk bt (gsTraces st)}
@@ -793,49 +1053,46 @@ resolveGraphWithRootsM env roots = do
     isSelfEdge _ _ = False
 
     addWarn msg =
-      modify' $ \st -> st {gsWarnings = msg : gsWarnings st}
+      modify' $ \st -> st {gsWarnings = prependWarning msg (gsWarnings st)}
 
-    warnCaDisabledOnce fp = do
-      already <- gets gsWarnedCaDisabled
-      unless already $ do
-        modify' $ \st -> st {gsWarnedCaDisabled = True}
-        addWarn (CaFeatureDisabled fp)
+    warnCaDisabledOnce drvRef = do
+      latched <- gets (Set.member WarningLatchCaFeatureDisabled . gsWarningLatches)
+      unless latched $ do
+        modify' $ \st ->
+          st
+            { gsWarningLatches = Set.insert WarningLatchCaFeatureDisabled (gsWarningLatches st),
+              gsWarnings = prependWarning (CaFeatureDisabled drvRef) (gsWarnings st)
+            }
 
-data RootResult = RootResult
-  { rrKeys :: [TraceKey],
-    rrOutPaths :: [FilePath],
-    rrResolvedBases :: Set Basename,
-    rrIsCaRelevant :: Bool
-  }
+emptyRootResult :: GraphRoot -> RootResult
+emptyRootResult root =
+  RootResult
+    { rrRoot = root,
+      rrKeys = Set.empty,
+      rrOutPaths = Set.empty,
+      rrResolvedBases = Set.empty,
+      rrWitness = mempty
+    }
 
-emptyRootResult :: RootResult
-emptyRootResult = RootResult [] [] Set.empty False
-
-hasFloatingOutputs :: DrvSummary -> Bool
-hasFloatingOutputs = elem OutCAFloating . Map.elems . dsOutputs
-
-hasDeferredOutputs :: DrvSummary -> Bool
-hasDeferredOutputs = elem OutDeferred . Map.elems . dsOutputs
-
-hasDynamicInputs :: DrvSummary -> Bool
-hasDynamicInputs = not . all (Map.null . dinChildren) . Map.elems . dsInputDrvs
-
-hasImpureOutputs :: DrvSummary -> Bool
-hasImpureOutputs = elem OutImpure . Map.elems . dsOutputs
+leafInfo :: DerivationBasename -> DrvSummary -> Set TraceKey -> ResolvedDrvInfo
+leafInfo drvBase summary childDeps =
+  ResolvedDrvInfo
+    { rdiSummary = summary,
+      rdiResolvedDrv = drvBase,
+      rdiDetOuts = extractStaticOutputs (dsOutputs summary),
+      rdiChildDeps = childDeps
+    }
 
 -- | Whether a derivation involves floating-CA outputs, deferred-IA outputs, or
 -- dynamic derivation inputs.
 isCaRelevantSummary :: DrvSummary -> Bool
-isCaRelevantSummary summary =
-  hasFloatingOutputs summary || hasDeferredOutputs summary || hasDynamicInputs summary
-
-needsResolution :: DrvSummary -> Bool
-needsResolution summary
-  | hasImpureOutputs summary = False
-  | hasDynamicInputs summary = True
-  | not (Map.null (dsInputDrvs summary)) =
-      hasFloatingOutputs summary || hasDeferredOutputs summary
-  | otherwise = False
+isCaRelevantSummary summary = case classifyDrv summary of
+  DrvResolutionNeedsInputs -> True
+  DrvResolutionLeafFloating -> True
+  DrvResolutionLeafDeferred -> True
+  DrvResolutionImpure -> False
+  DrvResolutionLeafStatic -> False
+  DrvResolutionStatic -> False
 
 extractStaticOutputs :: Map OutputName DrvOutputKind -> Map OutputName Basename
 extractStaticOutputs =
@@ -857,7 +1114,7 @@ resolveGraphPure storeDir readDrv resolveDrv localTraces rootDrvPaths =
     resolveGraphM
       ResolveEnv
         { envStoreDir = storeDir,
-          envCaEnabled = True,
+          envCaSupport = CaSupported,
           envReadDrv = Identity . readDrv,
           envResolveDrv = \d m -> Identity (resolveDrv d m),
           envLookupTrace = \(BuildTraceKey d o) -> Identity (Right (value <$> Map.lookup (TraceKey d o) localTraces)),

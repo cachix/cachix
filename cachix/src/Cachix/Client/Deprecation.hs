@@ -7,10 +7,14 @@
 -- deprecation metadata, ensuring repeated batch requests never spam @stderr@.
 module Cachix.Client.Deprecation
   ( NoticeTracker,
+    NoticeKey (..),
     defaultNoticeCooldown,
+    maxNoticeEntries,
     newNoticeTracker,
     newNoticeTrackerWith,
+    emitNoticeKey,
     emitNotice,
+    pruneSeenNotices,
     inspectResponseHeaders,
     emitV3Warnings,
     emitCapabilityDeprecations,
@@ -36,8 +40,9 @@ import Cachix.Types.Capabilities
     CapabilityName (..),
     capabilityDeprecation,
   )
-import Control.Concurrent.STM (TVar, newTVarIO, readTVar, writeTVar)
+import Control.Concurrent.STM (TVar, modifyTVar', newTVarIO, readTVarIO)
 import Data.CaseInsensitive qualified as CI
+import Data.List qualified as List
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
@@ -52,12 +57,30 @@ import System.Console.Pretty (Color (..), color)
 defaultNoticeCooldown :: NominalDiffTime
 defaultNoticeCooldown = 24 * 60 * 60
 
+-- | Maximum number of notice keys retained in the seen map.
+maxNoticeEntries :: Int
+maxNoticeEntries = 256
+
+-- | Closed set of notice identities, avoiding collisions between unrelated
+-- notices that happen to share textual prefixes.
+data NoticeKey
+  = EndpointDeprecatedNotice (Maybe Text) (Maybe UTCTime)
+  | V3UnknownFieldNotice Text
+  | V3UnknownParameterNotice Text
+  | V3SpecificWarningNotice Text
+  | V3RawWarningNotice Text Text
+  | CapabilityDeprecatedNotice CapabilityName
+  | BuildTraceWarningNotice Text
+  | LegacyNotice Text
+  deriving stock (Eq, Ord, Show)
+
 -- | In-process deduplication state for deprecation and API warnings.
 data NoticeTracker = NoticeTracker
-  { ntSeen :: TVar (Map Text UTCTime),
+  { ntSeen :: TVar (Map NoticeKey UTCTime),
     ntCooldown :: NominalDiffTime,
     ntNow :: IO UTCTime,
-    ntEmit :: Text -> IO ()
+    ntEmit :: Text -> IO (),
+    ntLock :: MVar ()
   }
 
 -- | Create a tracker that prints yellow warnings to @stderr@ with the default
@@ -71,35 +94,46 @@ newNoticeTracker =
 newNoticeTrackerWith :: NominalDiffTime -> IO UTCTime -> (Text -> IO ()) -> IO NoticeTracker
 newNoticeTrackerWith cooldown clock sink = do
   seen <- newTVarIO Map.empty
+  lock <- newMVar ()
   pure
     NoticeTracker
       { ntSeen = seen,
         ntCooldown = cooldown,
         ntNow = clock,
-        ntEmit = sink
+        ntEmit = sink,
+        ntLock = lock
       }
 
--- | Emit a notice if its deduplication key has not been shown within the
--- tracker's cooldown window.
-emitNotice :: NoticeTracker -> Text -> Text -> IO ()
-emitNotice NoticeTracker {ntSeen, ntCooldown, ntNow, ntEmit} key msg = do
-  now <- ntNow
-  shouldEmit <- atomically $ do
-    seen <- readTVar ntSeen
-    case Map.lookup key seen of
-      Just lastShown | diffUTCTime now lastShown < ntCooldown -> pure False
-      _ -> do
-        writeTVar ntSeen (Map.insert key now seen)
-        pure True
-  when shouldEmit (ntEmit msg)
+-- | Prune expired notices and bound the retained seen map to the newest
+-- 'maxNoticeEntries' entries.
+pruneSeenNotices :: NominalDiffTime -> Int -> UTCTime -> Map NoticeKey UTCTime -> Map NoticeKey UTCTime
+pruneSeenNotices cooldown maxEntries now seen =
+  let active = Map.filter (\lastShown -> diffUTCTime now lastShown < cooldown) seen
+   in if Map.size active <= maxEntries
+        then active
+        else
+          Map.fromList $
+            take maxEntries $
+              List.sortOn (Down . snd) (Map.toList active)
 
--- | Canonical deduplication key shared between HTTP @Deprecation@/@Sunset@
--- headers and V3 JSON @endpoint_deprecated@ warnings so an endpoint
--- deprecation is shown at most once per CLI run.
-endpointDeprecationKey :: Maybe UTCTime -> Maybe Text -> Text
-endpointDeprecationKey mSunset mDocs =
-  "endpoint-deprecated:"
-    <> T.intercalate "|" [fromMaybe "" mDocs, maybe "" show mSunset]
+-- | Emit a notice if its key has not been shown within the tracker's cooldown
+-- window. The key is recorded only after @ntEmit@ completes successfully.
+emitNoticeKey :: NoticeTracker -> NoticeKey -> Text -> IO ()
+emitNoticeKey NoticeTracker {ntSeen, ntCooldown, ntNow, ntEmit, ntLock} key msg =
+  withMVar ntLock $ \_ -> do
+    now <- ntNow
+    seen <- readTVarIO ntSeen
+    case Map.lookup key seen of
+      Just lastShown | diffUTCTime now lastShown < ntCooldown -> pass
+      _ -> do
+        ntEmit msg
+        atomically $
+          modifyTVar' ntSeen $
+            pruneSeenNotices ntCooldown maxNoticeEntries now . Map.insert key now
+
+-- | Emit a textual notice. Prefer 'emitNoticeKey' with a typed 'NoticeKey'.
+emitNotice :: NoticeTracker -> Text -> Text -> IO ()
+emitNotice tracker key = emitNoticeKey tracker (LegacyNotice key)
 
 -- | Render a concise human-readable warning message for CLI display.
 renderDeprecationNotice :: Maybe Text -> DeprecationInfo -> Text
@@ -131,7 +165,7 @@ inspectResponseHeaders tracker headers =
   case parseDeprecationHeaders [(CI.original name, val) | (name, val) <- headers] of
     Nothing -> pass
     Just info@DeprecationInfo {sunsetAt, deprecationUrl} ->
-      emitNotice tracker (endpointDeprecationKey sunsetAt deprecationUrl) (renderDeprecationNotice Nothing info)
+      emitNoticeKey tracker (EndpointDeprecatedNotice deprecationUrl sunsetAt) (renderDeprecationNotice Nothing info)
 
 -- | Emit V3 JSON warnings through the tracker, deduplicating lifecycle
 -- warnings (@endpoint_deprecated@ and unknown codes) and avoiding repetition
@@ -141,12 +175,13 @@ emitV3Warnings tracker = traverse_ $ \w ->
   let msg = renderWarning w
       key = case w of
         Known (Common EndpointDeprecated {sunset, docsUrl}) ->
-          endpointDeprecationKey sunset docsUrl
-        Known (Common (UnknownField _)) -> "v3-warning:unknown_field:" <> msg
-        Known (Common (UnknownParameter _)) -> "v3-warning:unknown_parameter:" <> msg
-        Known (Specific _) -> "v3-warning:specific:" <> msg
-        Unknown RawError {code} -> "v3-warning:" <> code <> ":" <> msg
-   in emitNotice tracker key msg
+          EndpointDeprecatedNotice docsUrl sunset
+        Known (Common (UnknownField _)) -> V3UnknownFieldNotice msg
+        Known (Common (UnknownParameter _)) -> V3UnknownParameterNotice msg
+        Known (Specific _) -> V3SpecificWarningNotice msg
+        Unknown RawError {code} -> V3RawWarningNotice code msg
+        DecodeFailed RawError {code} _ -> V3RawWarningNotice code msg
+   in emitNoticeKey tracker key msg
 
 -- | Check advertised capabilities for deprecation metadata and emit at most
 -- one notice per deprecated capability.
@@ -154,7 +189,7 @@ emitCapabilityDeprecations :: NoticeTracker -> [CapabilityName] -> Capabilities 
 emitCapabilityDeprecations tracker names caps =
   for_ names $ \capName ->
     for_ (capabilityDeprecation capName caps) $ \CapabilityDeprecation {sunset, message, docsUrl} ->
-      let key = "capability-deprecated:" <> renderCapabilityName capName
+      let key = CapabilityDeprecatedNotice capName
           body = case message of
             Just custom -> custom
             Nothing ->
@@ -164,4 +199,4 @@ emitCapabilityDeprecations tracker names caps =
                 <> maybe "" (\t -> " and will be removed on " <> T.pack (formatTime defaultTimeLocale "%Y-%m-%d" t)) sunset
                 <> ". Upgrade cachix to the latest version."
                 <> maybe "" (\u -> " See " <> u <> ".") docsUrl
-       in emitNotice tracker key body
+       in emitNoticeKey tracker key body

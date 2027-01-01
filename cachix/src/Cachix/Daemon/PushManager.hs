@@ -1,3 +1,5 @@
+{-# LANGUAGE LambdaCase #-}
+
 module Cachix.Daemon.PushManager
   ( newPushManagerEnv,
     runPushManager,
@@ -12,6 +14,7 @@ module Cachix.Daemon.PushManager
     newPushJob,
     addPushJob,
     addPushJobFromRequest,
+    addResolvedPushJob,
     lookupPushJob,
     withPushJob,
     resolvePushJob,
@@ -49,13 +52,16 @@ module Cachix.Daemon.PushManager
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
 import Cachix.Client.CNix (formatStorePathError, logStorePathWarning, resolveStorePaths)
 import Cachix.Client.Command.Push hiding (pushStrategy)
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.OptionsParser as Client.OptionsParser
   ( PushOptions (..),
   )
 import Cachix.Client.Push as Client.Push
 import Cachix.Client.Retry (retryAll)
+import Cachix.Client.V3 (renderWarning)
 import Cachix.Daemon.NarinfoQuery qualified as NarinfoQuery
 import Cachix.Daemon.Protocol qualified as Protocol
 import Cachix.Daemon.PushManager.PushJob qualified as PushJob
@@ -65,13 +71,13 @@ import Cachix.Daemon.Types.Log (Logger)
 import Cachix.Daemon.Types.PushEvent (PushEvent (..), PushEventMessage (..), newPushRetryStatus)
 import Cachix.Daemon.Types.PushManager
 import Cachix.Types.BinaryCache qualified as BinaryCache
+import Cachix.Types.Capabilities qualified as Capabilities
 import Conduit qualified as C
 import Control.Concurrent.Async qualified as Async
 import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM.TVar
 import Control.Monad.Catch qualified as E
 import Control.Monad.IO.Unlift (MonadUnliftIO)
-import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
 import Control.Retry (RetryStatus, rsIterNumber)
 import Data.ByteString qualified as BS
 import Data.HashMap.Strict qualified as HashMap
@@ -91,8 +97,18 @@ import Servant.Auth.Client
 import Servant.Conduit ()
 import UnliftIO.QSem qualified as QSem
 
-newPushManagerEnv :: (MonadIO m) => PushOptions -> NarinfoQuery.NarinfoQueryOptions -> PushParams PushManager () -> OnPushEvent -> Logger -> m PushManagerEnv
-newPushManagerEnv pushOptions batchOptions pmPushParams onPushEvent pmLogger = liftIO $ do
+newPushManagerEnv ::
+  (MonadIO m) =>
+  PushOptions ->
+  NarinfoQuery.NarinfoQueryOptions ->
+  PushParams PushManager () ->
+  BinaryCache.BinaryCache ->
+  Text ->
+  Deprecation.NoticeTracker ->
+  OnPushEvent ->
+  Logger ->
+  m PushManagerEnv
+newPushManagerEnv pushOptions batchOptions pmPushParams pmBinaryCache pmDomain pmNoticeTracker onPushEvent pmLogger = liftIO $ do
   pmPushJobs <- newTVarIO mempty
   pmPendingJobCount <- newTVarIO 0
   pmFailedJobCount <- newTVarIO 0
@@ -164,7 +180,7 @@ addPushJob pushJob = do
   let queueJob = do
         shuttingDown <- ShutdownLatch.isShuttingDownSTM pmShutdownLatch
         alreadyQueued <- HashMap.member pushId <$> readTVar pmPushJobs
-        if shuttingDown || alreadyQueued || PushJob.status pushJob /= Queued
+        if shuttingDown || alreadyQueued || not (PushJob.isQueued pushJob)
           then return False
           else do
             res <- tryWriteTask pmTaskQueue $ QueryMissingPaths pushId
@@ -185,6 +201,20 @@ addPushJob pushJob = do
 addPushJobFromRequest :: Protocol.PushRequest -> PushManager (Maybe Protocol.PushRequestId)
 addPushJobFromRequest pushRequest = do
   pushJob <- newPushJob pushRequest
+  success <- addPushJob pushJob
+  return $ if success then Just (PushJob.pushId pushJob) else Nothing
+
+-- | Queue a push job with an already-resolved build-trace chain so
+-- 'runQueryMissingPathsTask' does not re-walk the derivation graph.
+addResolvedPushJob :: [FilePath] -> BuildTrace.ResolvedChain -> PushManager (Maybe Protocol.PushRequestId)
+addResolvedPushJob storePaths chain = do
+  pushJob <-
+    PushJob.newWithResolvedTraces
+      Protocol.PushRequest
+        { Protocol.storePaths = storePaths,
+          Protocol.subscribeToUpdates = False
+        }
+      chain
   success <- addPushJob pushJob
   return $ if success then Just (PushJob.pushId pushJob) else Nothing
 
@@ -231,7 +261,7 @@ withPushJob pushId f =
 applyPushJobUpdates ::
   (Foldable t) =>
   t Protocol.PushRequestId ->
-  (UTCTime -> PushJob -> PushJob) ->
+  (UTCTime -> PushJob -> Maybe PushJob) ->
   PushManager [PushJob]
 applyPushJobUpdates pushIds update = do
   PushManagerEnv {pmPushJobs, pmPendingJobCount, pmFailedJobCount, pmStorePathIndex} <- ask
@@ -252,17 +282,14 @@ applyPushJobUpdates pushIds update = do
       case HashMap.lookup pushId jobs of
         Just job
           | not (PushJob.isProcessed job) ->
-              let job' = transitionIfDone ts (update ts job)
-               in (HashMap.insert pushId job' jobs, job' : acc)
+              case applyJobUpdate ts job of
+                Nothing -> (jobs, acc)
+                Just job' -> (HashMap.insert pushId job' jobs, job' : acc)
         _ -> (jobs, acc)
 
-    transitionIfDone ts job
-      | PushJob.isProcessed job = job
-      | Set.null (PushJob.pushQueue job) =
-          if PushJob.hasFailedPaths job
-            then PushJob.fail ts job
-            else PushJob.complete ts job
-      | otherwise = job
+    applyJobUpdate ts job = do
+      updatedJob <- update ts job
+      pure $ fromMaybe updatedJob (PushJob.transitionIfDone ts updatedJob)
 
 failPushJob :: Protocol.PushRequestId -> Text -> PushManager ()
 failPushJob pushId reason = void $ failPushJobs [pushId] reason
@@ -294,10 +321,12 @@ failPushJobs pushIds reason = withJobLock $ do
 
   pure failedJobs
   where
-    -- A job that fails before closure resolution has an empty queue; fall
-    -- back to the requested paths so subscribers still see the failure.
+    -- A job that fails before closure resolution (or during build-trace
+    -- publishing after its NAR queue is empty) has an empty queue; fall back to
+    -- the requested paths so subscribers still see the failure.
     unpushedPaths job
-      | isNothing (PushJob.startedAt job) = Set.fromList $ Protocol.storePaths (pushRequest job)
+      | isNothing (PushJob.startedAt job) || Set.null (PushJob.pushQueue job) =
+          Set.fromList $ Protocol.storePaths (pushRequest job)
       | otherwise = PushJob.pushQueue job
 
 pendingJobCount :: PushManager Int
@@ -365,6 +394,8 @@ resolvePushJob pushId closure = withJobLock $ do
     forM_ skippedPaths $ \path ->
       sendStorePathEventAt ts [pushId] (PushStorePathSkipped path)
     queueStorePaths pushId $ Set.toList (PushJob.rcMissingPaths closure)
+    when (not (PushJob.isProcessed pushJob) && Set.null (PushJob.pushQueue pushJob) && PushJob.hasPendingTraces pushJob) $
+      queueBuildTraces pushId
     when (PushJob.isProcessed pushJob) $
       pushFinished pushJob
   where
@@ -394,6 +425,13 @@ handleTask task = do
       runHandleMissingPathsResponseTask pushParams pushId batchResponse
     PushPath filePath ->
       runPushPathTask pushParams filePath
+    PublishBuildTraces pushId ->
+      runPublishBuildTracesTask pushParams pushId
+
+queueBuildTraces :: Protocol.PushRequestId -> PushManager ()
+queueBuildTraces pushId = do
+  queue <- asks pmTaskQueue
+  liftIO $ atomically $ writeTask queue (PublishBuildTraces pushId)
 
 runQueryMissingPathsTask :: PushParams PushManager () -> Protocol.PushRequestId -> PushManager ()
 runQueryMissingPathsTask pushParams pushId =
@@ -411,26 +449,107 @@ runQueryMissingPathsTask pushParams pushId =
     resolveClosure = do
       Katip.logLocM Katip.DebugS $ Katip.ls $ "Resolving closure for push job " <> (show pushId :: Text)
 
-      withPushJob pushId $ \pushJob -> do
-        let sps = Protocol.storePaths (pushRequest pushJob)
-            store = pushParamsStore pushParams
+      withPushJob pushId $ \pushJob ->
+        when (PushJob.isActive pushJob) $
+          for_ (PushJob.buildTraceState pushJob) $ \traceState -> do
+            bc <- asks pmBinaryCache
+            let sps = Protocol.storePaths (pushRequest pushJob)
+                store = pushParamsStore pushParams
+                caps = BinaryCache.capabilities bc
+                supportsTraces = Capabilities.hasCapability Capabilities.publishBuildTraces caps
 
-        -- Resolve paths and track which ones are invalid
-        (errors, validPaths) <- liftIO $ resolveStorePaths store sps
+            BuildTrace.PushPlan {..} <- case traceState of
+              TracesPreResolved preResolved -> do
+                (invalidPaths, validPaths) <- liftIO $ resolveStorePaths store sps
+                pruned <-
+                  if supportsTraces
+                    then liftIO $ BuildTrace.pruneChainToStorePaths store validPaths preResolved
+                    else pure BuildTrace.emptyResolvedChain
+                pure (BuildTrace.PushPlan validPaths invalidPaths pruned)
+              TracesUnplanned ->
+                liftIO $ BuildTrace.planPushTargets store supportsTraces sps
+              TracesPending existing -> do
+                (invalidPaths, validPaths) <- liftIO $ resolveStorePaths store sps
+                pure (BuildTrace.PushPlan validPaths invalidPaths existing)
+              TracesDone -> do
+                (invalidPaths, validPaths) <- liftIO $ resolveStorePaths store sps
+                pure (BuildTrace.PushPlan validPaths invalidPaths BuildTrace.emptyResolvedChain)
 
-        -- Log warnings for invalid paths
-        liftIO $ for_ errors $ uncurry logStorePathWarning
+            for_ (BuildTrace.rcWarnings ppChain) $ \w ->
+              Katip.logLocM Katip.WarningS $ Katip.ls $ BuildTrace.renderResolveWarning w
 
-        -- Emit PushStorePathInvalid events for invalid paths
-        ts <- liftIO getCurrentTime
-        forM_ errors $ \(path, err) ->
-          sendStorePathEventForActiveJobsAt ts [pushId] (PushStorePathInvalid path (formatStorePathError err))
+            -- Log warnings for invalid paths
+            liftIO $ for_ ppInvalidPaths $ uncurry logStorePathWarning
 
-        paths <- computeClosure store validPaths
+            updatedJobs <-
+              withJobLock $
+                applyPushJobUpdates [pushId] (\_ -> PushJob.setPlannedTraces ppChain)
 
-        -- Use async batch manager for narinfo queries (non-blocking)
-        batchManager <- asks pmNarinfoQueryManager
-        NarinfoQuery.submitRequest batchManager pushId paths
+            if null updatedJobs
+              then
+                Katip.logLocM Katip.DebugS $
+                  Katip.ls $
+                    "Push job " <> (show pushId :: Text) <> " is no longer active, ignoring build trace plan"
+              else do
+                -- Emit PushStorePathInvalid events for invalid paths
+                ts <- liftIO getCurrentTime
+                forM_ ppInvalidPaths $ \(path, err) ->
+                  sendStorePathEventForActiveJobsAt ts [pushId] (PushStorePathInvalid path (formatStorePathError err))
+
+                paths <- computeClosure store ppValidPaths
+
+                if null paths
+                  then resolvePushJob pushId (PushJob.ResolvedClosure Set.empty Set.empty)
+                  else do
+                    -- Use async batch manager for narinfo queries (non-blocking)
+                    batchManager <- asks pmNarinfoQueryManager
+                    NarinfoQuery.submitRequest batchManager pushId paths
+
+runPublishBuildTracesTask :: PushParams PushManager () -> Protocol.PushRequestId -> PushManager ()
+runPublishBuildTracesTask pushParams pushId =
+  publishJobTraces `withException` failTraces
+  where
+    failTraces :: SomeException -> PushManager ()
+    failTraces err = do
+      let reason = "Failed to publish build traces: " <> toS (displayException err)
+      Katip.katipAddContext (Katip.sl "error" (displayException err)) $
+        Katip.logLocM Katip.ErrorS $
+          Katip.ls $
+            "Failed to publish build traces for push job " <> (show pushId :: Text)
+      failPushJob pushId reason
+
+    publishJobTraces =
+      withPushJob pushId $ \pushJob ->
+        unless (PushJob.isProcessed pushJob) $
+          for_ (PushJob.buildTraceState pushJob) $ \case
+            TracesPending chain -> do
+              bc <- asks pmBinaryCache
+              domain <- asks pmDomain
+              tracker <- asks pmNoticeTracker
+              report <-
+                liftIO $
+                  publishTracesForChainWith
+                    pushParams
+                    domain
+                    (BinaryCache.publicSigningKeys bc)
+                    (BinaryCache.capabilities bc)
+                    chain
+              for_ (BuildTrace.porServerWarnings report) $ \w ->
+                Katip.logLocM Katip.WarningS $ Katip.ls ("build traces: " <> renderWarning w)
+              for_ (BuildTrace.porWarnings report) $ \w ->
+                Katip.logLocM Katip.WarningS $ Katip.ls ("build traces: " <> w)
+              liftIO $ BuildTrace.emitPublishReportWarnings tracker report
+              case BuildTrace.porErrors report of
+                [] -> completeTraces
+                errs -> do
+                  let reason = "Failed to publish build traces: " <> T.intercalate "; " errs
+                  Katip.logLocM Katip.ErrorS $ Katip.ls reason
+                  failPushJob pushId reason
+            _ -> pass
+
+    completeTraces = withJobLock $ do
+      updatedJobs <- applyPushJobUpdates [pushId] (const PushJob.markBuildTracesDone)
+      for_ (filter PushJob.isProcessed updatedJobs) pushFinished
 
 runHandleMissingPathsResponseTask :: PushParams PushManager () -> Protocol.PushRequestId -> NarinfoQuery.NarinfoResponse -> PushManager ()
 runHandleMissingPathsResponseTask pushParams pushId batchResponse =
@@ -482,6 +601,12 @@ runPushPathTask pushParams filePath = do
 
         retryAll $ uploadStorePath pushParams storePath
 
+data ProgressState = ProgressState
+  { psLastEmitNs :: Word64,
+    psCurrentBytes :: Int64,
+    psLastEmittedBytes :: Int64
+  }
+
 newPushStrategy ::
   Store ->
   Maybe Token ->
@@ -518,24 +643,41 @@ newPushStrategy store authToken opts cacheName compressionMethod storePath =
       onUncompressedNARStream _ size = do
         sp <- liftIO $ storePathToPath store storePath
         progressEmitIntervalNs <- asks pmProgressEmitIntervalNs
-        lastEmitNsRef <- liftIO $ newIORef =<< getMonotonicTimeNSec
-        currentBytesRef <- liftIO $ newIORef (0 :: Int64)
-        lastEmittedBytesRef <- liftIO $ newIORef (0 :: Int64)
+        progressRef <- liftIO $ do
+          initialTimestampNs <- getMonotonicTimeNSec
+          newIORef $
+            ProgressState
+              { psLastEmitNs = initialTimestampNs,
+                psCurrentBytes = 0,
+                psLastEmittedBytes = 0
+              }
         C.awaitForever $ \chunk -> do
           let newBytes = fromIntegral (BS.length chunk)
-          currentBytes <- liftIO $ atomicModifyIORef' currentBytesRef (\b -> (b + newBytes, b + newBytes))
-          lastEmitNs <- liftIO $ readIORef lastEmitNsRef
-          nowNs <- liftIO getMonotonicTimeNSec
-
-          when (nowNs - lastEmitNs >= progressEmitIntervalNs || currentBytes == size) $ do
-            liftIO $ writeIORef lastEmitNsRef nowNs
-            lastEmitted <- liftIO $ readIORef lastEmittedBytesRef
-            let emitBytes = currentBytes - lastEmitted
-            liftIO $ writeIORef lastEmittedBytesRef currentBytes
-            when (emitBytes > 0) $
+          (emitBytes, currentBytes) <- liftIO $ do
+            nowNs <- getMonotonicTimeNSec
+            atomicModifyIORef' progressRef $ \ProgressState {..} ->
+              let updatedBytes = psCurrentBytes + newBytes
+               in if nowNs - psLastEmitNs >= progressEmitIntervalNs || updatedBytes == size
+                    then
+                      ( ProgressState
+                          { psLastEmitNs = nowNs,
+                            psCurrentBytes = updatedBytes,
+                            psLastEmittedBytes = updatedBytes
+                          },
+                        (updatedBytes - psLastEmittedBytes, updatedBytes)
+                      )
+                    else
+                      ( ProgressState
+                          { psLastEmitNs = psLastEmitNs,
+                            psCurrentBytes = updatedBytes,
+                            psLastEmittedBytes = psLastEmittedBytes
+                          },
+                        (0, updatedBytes)
+                      )
+          when (emitBytes > 0) $
+            lift $
               lift $
-                lift $
-                  pushStorePathProgress (toS sp) currentBytes emitBytes
+                pushStorePathProgress (toS sp) currentBytes emitBytes
 
           C.yield chunk
 
@@ -570,12 +712,12 @@ pushStarted pushJob@PushJob {pushId} = do
           PushEvent timestamp pushId PushStarted
 
 pushFinished :: PushJob -> PushManager ()
-pushFinished pushJob@PushJob {pushId} = void $ runMaybeT $ do
+pushFinished pushJob@PushJob {pushId} = do
   let defaultDuration = 0
-  pushDuration <- MaybeT $ pure $ Just (fromMaybe defaultDuration $ PushJob.duration pushJob)
+      pushDuration = fromMaybe defaultDuration $ PushJob.duration pushJob
 
   defaultCompletedAt <- liftIO getCurrentTime
-  completedAt <- MaybeT $ pure $ Just (fromMaybe defaultCompletedAt $ PushJob.completedAt pushJob)
+  let completedAt = fromMaybe defaultCompletedAt $ PushJob.completedAt pushJob
 
   Katip.logLocM Katip.InfoS $
     Katip.ls $
@@ -588,11 +730,11 @@ pushFinished pushJob@PushJob {pushId} = void $ runMaybeT $ do
         ]
 
   sendPushEvent <- asks pmOnPushEvent
-  liftIO $ do
+  liftIO $
     sendPushEvent pushId $
       PushEvent completedAt pushId PushFinished
 
-  lift $ removePushJob pushId
+  removePushJob pushId
 
 sendStorePathEvent :: (Foldable f) => f Protocol.PushRequestId -> PushEventMessage -> PushManager ()
 sendStorePathEvent pushIds msg = do
@@ -628,11 +770,14 @@ pushStorePathFailed storePath errMsg =
 -- waiting for it, then emit the event to those jobs only. Jobs that already
 -- reached a terminal state (e.g. failed during shutdown) receive nothing, so
 -- 'PushFinished' stays the last event a subscriber sees.
-finishStorePath :: FilePath -> (FilePath -> PushJob -> PushJob) -> PushEventMessage -> PushManager ()
+finishStorePath :: FilePath -> (FilePath -> PushJob -> Maybe PushJob) -> PushEventMessage -> PushManager ()
 finishStorePath storePath markStorePath msg = withJobLock $ do
   pushIds <- lookupStorePathIndex storePath
   updatedJobs <- applyPushJobUpdates pushIds (\_ -> markStorePath storePath)
   sendStorePathEvent (map PushJob.pushId updatedJobs) msg
+  for_ updatedJobs $ \job ->
+    when (PushJob.isActive job && Set.null (PushJob.pushQueue job) && PushJob.hasPendingTraces job) $
+      queueBuildTraces (PushJob.pushId job)
   for_ (filter PushJob.isProcessed updatedJobs) pushFinished
   removeStorePath storePath
 
@@ -649,7 +794,7 @@ withJobLock action = do
 sendStorePathEventForActiveJobsAt :: (Foldable f) => UTCTime -> f Protocol.PushRequestId -> PushEventMessage -> PushManager ()
 sendStorePathEventForActiveJobsAt timestamp pushIds msg = withJobLock $ do
   pushJobs <- asks pmPushJobs >>= liftIO . readTVarIO
-  let isActive pushId = maybe False (not . PushJob.isProcessed) $ HashMap.lookup pushId pushJobs
+  let isActive pushId = maybe False PushJob.isActive $ HashMap.lookup pushId pushJobs
   sendStorePathEventAt timestamp (filter isActive $ toList pushIds) msg
 
 storeToFilePath :: (MonadIO m) => Store -> StorePath -> m FilePath

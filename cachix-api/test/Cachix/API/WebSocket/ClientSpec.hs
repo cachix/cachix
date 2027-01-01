@@ -1,4 +1,4 @@
-module WebSocketClientSpec where
+module Cachix.API.WebSocket.ClientSpec where
 
 import Cachix.API.WebSocket.Client
 import qualified Data.IORef as IORef
@@ -8,7 +8,7 @@ import Protolude
 import Test.Hspec
 
 spec :: Spec
-spec = describe "WebSocket handshake errors" $ do
+spec = describe "handshake errors" $ do
   for_ [(400, "Bad Request"), (401, "Unauthorized")] $ \(status, message) ->
     it ("exposes HTTP " <> show status <> " rejections with their response headers") $ do
       let response = WS.ResponseHead status message [("WWW-Authenticate", "Bearer")]

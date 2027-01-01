@@ -1,5 +1,6 @@
 module Cachix.Types.BinaryCache where
 
+import Cachix.Types.Capabilities (Capabilities)
 import Cachix.Types.Permission (Permission)
 import Data.Aeson (FromJSON, ToJSON)
 import qualified Data.OpenApi as OpenApi
@@ -17,7 +18,11 @@ data BinaryCache = BinaryCache
     publicSigningKeys :: [Text],
     githubUsername :: Text,
     permission :: Permission,
-    preferredCompressionMethod :: CompressionMethod
+    preferredCompressionMethod :: CompressionMethod,
+    -- | The features that the server offers for this cache.
+    -- Two caches of one account can offer different features.
+    -- Empty when the server predates capabilities.
+    capabilities :: Capabilities
   }
   deriving (Show, Generic, FromJSON, ToJSON, Swagger.ToSchema, OpenApi.ToSchema, NFData)
 

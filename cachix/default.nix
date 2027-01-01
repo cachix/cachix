@@ -1,12 +1,12 @@
 { mkDerivation, aeson, amazonka, amazonka-core, amazonka-s3
 , ascii-progress, async, attoparsec, base, base64-bytestring
-, bytestring, cachix-api, concurrent-extra, conduit
-, conduit-concurrent-map, conduit-extra, conduit-zstd, containers
-, crypton, deepseq, dhall, directory, ed25519, either, exceptions
-, extra, filepath, fsnotify, generic-lens, hercules-ci-cnix-store
-, here, hnix-store-core, hnix-store-nar, hspec, hspec-discover
-, http-client, http-client-tls, http-conduit, http-media
-, http-types, immortal, inline-c-cpp, katip, lib, lukko
+, bytestring, cachix-api, case-insensitive, concurrent-extra
+, conduit, conduit-concurrent-map, conduit-extra, conduit-zstd
+, containers, crypton, deepseq, dhall, directory, ed25519, either
+, exceptions, extra, filepath, fsnotify, generic-lens
+, hercules-ci-cnix-store, here, hnix-store-core, hnix-store-nar
+, hspec, hspec-discover, http-client, http-client-tls, http-conduit
+, http-media, http-types, immortal, inline-c-cpp, katip, lib, lukko
 , lzma-conduit, megaparsec, microlens, netrc, network, nix
 , nix-narinfo, optparse-applicative, pqueue, pretty-terminal
 , prettyprinter, process, protolude, ram, resourcet, retry
@@ -26,15 +26,15 @@ mkDerivation {
   libraryHaskellDepends = [
     aeson amazonka amazonka-core amazonka-s3 ascii-progress async
     attoparsec base base64-bytestring bytestring cachix-api
-    concurrent-extra conduit conduit-concurrent-map conduit-extra
-    conduit-zstd containers crypton deepseq dhall directory ed25519
-    either exceptions extra filepath fsnotify generic-lens
-    hercules-ci-cnix-store here hnix-store-core hnix-store-nar
-    http-client http-client-tls http-conduit http-media http-types
-    immortal inline-c-cpp katip lukko lzma-conduit megaparsec microlens
-    netrc network nix-narinfo optparse-applicative pqueue
-    pretty-terminal prettyprinter process protolude ram resourcet retry
-    safe-exceptions secretspec-ipc servant servant-auth
+    case-insensitive concurrent-extra conduit conduit-concurrent-map
+    conduit-extra conduit-zstd containers crypton deepseq dhall
+    directory ed25519 either exceptions extra filepath fsnotify
+    generic-lens hercules-ci-cnix-store here hnix-store-core
+    hnix-store-nar http-client http-client-tls http-conduit http-media
+    http-types immortal inline-c-cpp katip lukko lzma-conduit
+    megaparsec microlens netrc network nix-narinfo optparse-applicative
+    pqueue pretty-terminal prettyprinter process protolude ram
+    resourcet retry safe-exceptions secretspec-ipc servant servant-auth
     servant-auth-client servant-client servant-conduit stm stm-chans
     stm-conduit systemd temporary text time toml-parser transformers
     unix unliftio unliftio-core unordered-containers uri-bytestring
@@ -46,12 +46,12 @@ mkDerivation {
     stm-chans stm-conduit time uuid websockets
   ];
   testHaskellDepends = [
-    aeson async base bytestring cachix-api containers dhall directory
-    extra filepath hercules-ci-cnix-store here hspec http-client
-    http-client-tls http-types inline-c-cpp katip network nix-narinfo
-    process protolude retry servant servant-auth-client servant-client
-    servant-client-core stm temporary text time unix unliftio uuid
-    versions
+    aeson async base base64-bytestring bytestring cachix-api containers
+    dhall directory ed25519 extra filepath hercules-ci-cnix-store here
+    hspec http-client http-client-tls http-types inline-c-cpp katip
+    network nix-narinfo process protolude retry servant
+    servant-auth-client servant-client servant-client-core stm
+    temporary text time unix unliftio uuid versions
   ];
   testPkgconfigDepends = [ nix ];
   testToolDepends = [ hspec-discover ];

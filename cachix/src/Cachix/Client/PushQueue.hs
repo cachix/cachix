@@ -8,6 +8,7 @@ Use SIGINT to safely exit on demand.
 -}
 module Cachix.Client.PushQueue
   ( startWorkers,
+    startWorkersWithCallback,
     Queue,
   )
 where
@@ -18,7 +19,7 @@ import Cachix.Client.Push qualified as Push
 import Cachix.Client.Retry (retryAll)
 import Control.Concurrent.Async
 import Control.Concurrent.Extra (once)
-import Control.Concurrent.STM (TVar, modifyTVar', newTVarIO, readTVar)
+import Control.Concurrent.STM (TVar, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Concurrent.STM.Lock qualified as Lock
 import Control.Concurrent.STM.TBQueue qualified as TBQueue
 import Data.Set qualified as S
@@ -29,89 +30,128 @@ import System.Systemd.Daemon qualified as Systemd
 
 type Queue = TBQueue.TBQueue StorePath
 
-data PushWorkerState = PushWorkerState
-  { pushQueue :: Queue,
-    inProgress :: TVar Int
+-- | Coupled queue state, updated atomically as one STM record.
+data QueueState = QueueState
+  { qsQueryQueue :: Queue,
+    qsPushQueue :: Queue,
+    qsInProgress :: !Int,
+    qsAlreadyQueued :: S.Set StorePath,
+    qsLock :: !Lock.Lock
   }
 
-data QueryWorkerState = QueryWorkerState
-  { queryQueue :: Queue,
-    alreadyQueued :: S.Set StorePath,
-    lock :: Lock.Lock
-  }
+newtype QueueWorkers = QueueWorkers (TVar QueueState)
 
-worker :: Push.PushParams IO () -> PushWorkerState -> IO ()
-worker pushParams workerState = forever $ do
-  storePath <- atomically $ TBQueue.readTBQueue $ pushQueue workerState
-  bracket_ (inProgressModify (+ 1)) (inProgressModify (\x -> x - 1)) $ do
-    let store = Push.pushParamsStore pushParams
-    validateStorePath store storePath >>= \case
-      Left err -> logStorePathWarning' store storePath err
-      Right validStorePath -> do
-        (_, missingPaths) <- getMissingPathsForClosure pushParams [validStorePath]
-        for_ missingPaths $ \missingPath ->
-          retryAll $ Push.uploadStorePath pushParams missingPath
-  where
-    inProgressModify f =
-      atomically $ modifyTVar' (inProgress workerState) f
+data WorkerKind = PushWorker | QueryWorker
+  deriving stock (Eq, Show)
+
+data WorkerUnexpectedExit = WorkerUnexpectedExit WorkerKind
+  deriving stock (Eq, Show)
+
+instance Exception WorkerUnexpectedExit
+
+worker :: Push.PushParams IO () -> QueueWorkers -> (StorePath -> IO ()) -> IO ()
+worker pushParams (QueueWorkers stateVar) onPathReady =
+  forever $
+    bracket
+      ( atomically $ do
+          queueState <- readTVar stateVar
+          storePath <- TBQueue.readTBQueue (qsPushQueue queueState)
+          writeTVar stateVar queueState {qsInProgress = qsInProgress queueState + 1}
+          pure storePath
+      )
+      ( \storePath -> atomically $
+          modifyTVar' stateVar $ \queueState ->
+            queueState
+              { qsInProgress = qsInProgress queueState - 1,
+                qsAlreadyQueued = S.delete storePath (qsAlreadyQueued queueState)
+              }
+      )
+      ( \storePath -> do
+          let store = Push.pushParamsStore pushParams
+          validateStorePath store storePath >>= \case
+            Left err -> logStorePathWarning' store storePath err
+            Right validStorePath -> do
+              (_, missingPaths) <- getMissingPathsForClosure pushParams [validStorePath]
+              for_ missingPaths $ \missingPath ->
+                retryAll $ Push.uploadStorePath pushParams missingPath
+              onPathReady validStorePath
+      )
 
 -- NOTE: producer is responsible for signaling SIGINT upon termination
 -- NOTE: producer should return an `IO ()` that should be a blocking operation for terminating it
 startWorkers :: Int -> (Queue -> IO (IO ())) -> Push.PushParams IO () -> IO ()
-startWorkers numWorkers mkProducer pushParams = do
+startWorkers numWorkers mkProducer pushParams =
+  startWorkersWithCallback numWorkers mkProducer pushParams (const pass)
+
+-- | Like 'startWorkers', but invokes @onPathReady@ for each store path strictly
+-- after its NAR closure has been uploaded (or verified already present on the
+-- cache).
+startWorkersWithCallback :: Int -> (Queue -> IO (IO ())) -> Push.PushParams IO () -> (StorePath -> IO ()) -> IO ()
+startWorkersWithCallback numWorkers mkProducer pushParams onPathReady = do
   -- start query worker
   (newQueryQueue, newPushQueue, newLock) <-
     atomically $
       (,,) <$> TBQueue.newTBQueue 100_000 <*> TBQueue.newTBQueue 100_000 <*> Lock.new
-  let queryWorkerState = QueryWorkerState newQueryQueue S.empty newLock
-  queryWorker <- async $ queryLoop queryWorkerState newPushQueue pushParams
+  stateVar <-
+    newTVarIO $
+      QueueState
+        { qsQueryQueue = newQueryQueue,
+          qsPushQueue = newPushQueue,
+          qsInProgress = 0,
+          qsAlreadyQueued = S.empty,
+          qsLock = newLock
+        }
+  let workers = QueueWorkers stateVar
+  queryWorker <- async $ do
+    queryLoop workers pushParams
+    pure QueryWorker
 
   -- start push workers
   stopProducerCallback <- mkProducer newQueryQueue
-  progress <- newTVarIO 0
-  let pushWorkerState = PushWorkerState newPushQueue progress
-  pushWorker <- async $ replicateConcurrently_ numWorkers $ worker pushParams pushWorkerState
+  pushWorker <- async $ do
+    replicateConcurrently_ numWorkers $ worker pushParams workers onPathReady
+    pure PushWorker
 
   -- Gracefully shutdown the workers on interrupt
   let handler =
         Signals.CatchOnce $
-          exitOnceQueueIsEmpty stopProducerCallback pushWorker queryWorker queryWorkerState pushWorkerState
+          exitOnceQueueIsEmpty stopProducerCallback pushWorker queryWorker workers
   for_ [Signals.sigINT, Signals.sigTERM] $ \signal ->
     Signals.installHandler signal handler Nothing
 
-  (_, eitherException) <- waitAnyCatchCancel [pushWorker, queryWorker]
-  case eitherException of
-    Left exc | fromException exc == Just StopWorker -> return ()
+  (_, result) <- waitAnyCatchCancel [pushWorker, queryWorker]
+  case result of
+    Left exc | fromException exc == Just StopWorker -> pure ()
     Left exc -> throwIO exc
-    Right () -> return ()
+    Right workerKind -> throwIO $ WorkerUnexpectedExit workerKind
 
 data StopWorker = StopWorker
   deriving (Eq, Show)
 
 instance Exception StopWorker
 
-queryLoop :: QueryWorkerState -> Queue -> Push.PushParams IO () -> IO ()
-queryLoop workerState pushqueue pushParams = do
+queryLoop :: QueueWorkers -> Push.PushParams IO () -> IO ()
+queryLoop workers@(QueueWorkers stateVar) pushParams = do
   -- this blocks until item is available and doesn't remove it from the queue
-  _ <- atomically $ TBQueue.peekTBQueue (queryQueue workerState)
-  (missingStorePathsSet, alreadyQueuedSet) <- Lock.with (lock workerState) $ do
-    storePaths <- atomically $ TBQueue.flushTBQueue (queryQueue workerState)
-    -- if push queue is empty we can our store path cache here as getClosure will do its job
-    alreadyQueuedSet <- atomically $ do
-      isEmpty <- TBQueue.isEmptyTBQueue pushqueue
-      if isEmpty
-        then return S.empty
-        else return $ alreadyQueued workerState
-    (missingStorePaths, _) <- Push.getMissingPathsForClosure pushParams storePaths
-    let missingStorePathsSet = S.fromList missingStorePaths
-        uncachedMissingStorePaths = S.difference missingStorePathsSet alreadyQueuedSet
-    atomically $ for_ uncachedMissingStorePaths $ TBQueue.writeTBQueue pushqueue
-    return (missingStorePathsSet, alreadyQueuedSet)
-  queryLoop (workerState {alreadyQueued = S.union missingStorePathsSet alreadyQueuedSet}) pushqueue pushParams
+  _ <- atomically $ do
+    queueState <- readTVar stateVar
+    TBQueue.peekTBQueue (qsQueryQueue queueState)
+  lock <- atomically $ qsLock <$> readTVar stateVar
+  Lock.with lock $ do
+    queryQueue <- atomically $ qsQueryQueue <$> readTVar stateVar
+    storePaths <- atomically $ TBQueue.flushTBQueue queryQueue
+    (closurePaths, _) <- Push.getMissingPathsForClosure pushParams storePaths
+    let closurePathSet = S.fromList closurePaths
+    atomically $ do
+      queueState <- readTVar stateVar
+      let uncachedPaths = S.difference closurePathSet (qsAlreadyQueued queueState)
+      for_ uncachedPaths $ TBQueue.writeTBQueue (qsPushQueue queueState)
+      writeTVar stateVar queueState {qsAlreadyQueued = S.union uncachedPaths (qsAlreadyQueued queueState)}
+  queryLoop workers pushParams
 
 -- | Stop watching the store and push all pending store paths.
-exitOnceQueueIsEmpty :: IO () -> Async () -> Async () -> QueryWorkerState -> PushWorkerState -> IO ()
-exitOnceQueueIsEmpty stopProducerCallback pushWorker queryWorker queryWorkerState pushWorkerState =
+exitOnceQueueIsEmpty :: IO () -> Async WorkerKind -> Async WorkerKind -> QueueWorkers -> IO ()
+exitOnceQueueIsEmpty stopProducerCallback pushWorker queryWorker (QueueWorkers stateVar) =
   join . once $ do
     putErrText "Stopped watching /nix/store and waiting for queue to empty ..."
 
@@ -132,12 +172,16 @@ exitOnceQueueIsEmpty stopProducerCallback pushWorker queryWorker queryWorkerStat
 
     go = do
       (isDone, inprogress, queueLength) <- atomically $ do
-        pushQueueLength <- TBQueue.lengthTBQueue $ pushQueue pushWorkerState
-        queryQueueLength <- TBQueue.lengthTBQueue $ queryQueue queryWorkerState
-        inprogress <- readTVar $ inProgress pushWorkerState
-        isLocked <- Lock.locked (lock queryWorkerState)
-        let isDone = pushQueueLength == 0 && queryQueueLength == 0 && inprogress == 0 && not isLocked
-        return (isDone, inprogress, pushQueueLength)
+        queueState <- readTVar stateVar
+        pushQueueEmpty <- TBQueue.isEmptyTBQueue (qsPushQueue queueState)
+        queryQueueEmpty <- TBQueue.isEmptyTBQueue (qsQueryQueue queueState)
+        isLocked <- Lock.locked (qsLock queueState)
+        let isDone = pushQueueEmpty && queryQueueEmpty && qsInProgress queueState == 0 && not isLocked
+        if isDone
+          then pure (True, qsInProgress queueState, 0)
+          else do
+            pushQueueLength <- TBQueue.lengthTBQueue (qsPushQueue queueState)
+            pure (False, qsInProgress queueState, pushQueueLength)
       if isDone
         then do
           stopWorkers

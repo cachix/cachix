@@ -7,8 +7,9 @@ module Cachix.Daemon.Types.PushManager
     PushManager (..),
     PushJobStore,
     PushJob (..),
+    BuildTraceState (..),
     JobStatus (..),
-    JobStats (..),
+    JobPhase (..),
     PushResult (..),
     OnPushEvent,
     Task (..),
@@ -16,6 +17,8 @@ module Cachix.Daemon.Types.PushManager
   )
 where
 
+import Cachix.Client.BuildTrace qualified as BuildTrace
+import Cachix.Client.Deprecation (NoticeTracker)
 import Cachix.Client.Push (PushParams)
 import Cachix.Daemon.Log qualified as Log
 import Cachix.Daemon.NarinfoQuery (NarinfoQueryManager)
@@ -25,6 +28,7 @@ import Cachix.Daemon.ShutdownLatch (ShutdownLatch)
 import Cachix.Daemon.Types.Log (Logger)
 import Cachix.Daemon.Types.PushEvent (PushEvent (..))
 import Cachix.Daemon.Types.TaskQueue (TaskQueue)
+import Cachix.Types.BinaryCache qualified as BinaryCache
 import Control.Concurrent.STM.TVar
 import Control.Monad.Catch
 import Control.Monad.IO.Unlift (MonadUnliftIO)
@@ -40,14 +44,16 @@ data Task
   = QueryMissingPaths Protocol.PushRequestId
   | HandleMissingPathsResponse Protocol.PushRequestId (Either Text NarinfoQuery.NarinfoResponse)
   | PushPath FilePath
+  | PublishBuildTraces Protocol.PushRequestId
   deriving stock (Eq)
 
 -- | Ord instance that only compares constructors for priority
--- PushPath > HandleMissingPathsResponse > QueryMissingPaths
+-- PublishBuildTraces > PushPath > HandleMissingPathsResponse > QueryMissingPaths
 instance Ord Task where
   compare = comparing taskPriority
     where
       taskPriority :: Task -> Int
+      taskPriority (PublishBuildTraces _) = 4
       taskPriority (PushPath _) = 3
       taskPriority (HandleMissingPathsResponse _ _) = 2
       taskPriority (QueryMissingPaths _) = 1
@@ -61,6 +67,9 @@ type StorePathIndex = TVar (HashMap FilePath (Seq.Seq Protocol.PushRequestId))
 -- If we do, then we can we get stop/resume for free.
 data PushManagerEnv = PushManagerEnv
   { pmPushParams :: PushParams PushManager (),
+    pmBinaryCache :: BinaryCache.BinaryCache,
+    pmDomain :: Text,
+    pmNoticeTracker :: NoticeTracker,
     -- | A store of push jobs indexed by a PushRequestId.
     pmPushJobs :: PushJobStore,
     -- | A mapping of store paths to push requests.
@@ -118,7 +127,36 @@ instance Katip.KatipContext PushManager where
   getKatipNamespace = Log.getKatipNamespace <$> asks pmLogger
   localKatipNamespace f (PushManager m) = PushManager (local (\s -> s {pmLogger = Log.localKatipNamespace f (pmLogger s)}) m)
 
+-- | Explicit lifecycle of build-trace resolution and publishing for a 'PushJob'.
+data BuildTraceState
+  = -- | Newly queued job; build traces have not been planned yet.
+    TracesUnplanned
+  | -- | Build traces were already resolved before queueing; skip re-walking
+    -- derivations during closure resolution, then validate and prune.
+    TracesPreResolved BuildTrace.ResolvedChain
+  | -- | Build traces are pruned to valid outputs and waiting to be published
+    -- after all NAR uploads finish.
+    TracesPending BuildTrace.ResolvedChain
+  | -- | Build trace publishing is not needed or has completed.
+    TracesDone
+  deriving stock (Eq, Show)
+
+-- | Coarse job status derived from 'JobPhase' for reporting.
 data JobStatus = Queued | Running | Completed | Failed
+  deriving stock (Eq, Show)
+
+-- | Lifecycle phase of a push job with its timestamps and, while active, its
+-- build-trace state. Terminal phases carry no build-trace state so illegal
+-- combinations cannot be represented.
+--
+-- Fields: @JobQueued createdAt traceState@; @JobRunning createdAt startedAt
+-- traceState@; @JobCompleted createdAt startedAt completedAt@; @JobFailed
+-- createdAt startedAt completedAt@.
+data JobPhase
+  = JobQueued UTCTime BuildTraceState
+  | JobRunning UTCTime UTCTime BuildTraceState
+  | JobCompleted UTCTime (Maybe UTCTime) UTCTime
+  | JobFailed UTCTime (Maybe UTCTime) UTCTime
   deriving stock (Eq, Show)
 
 -- | A push request that has been queued for processing.
@@ -127,14 +165,12 @@ data PushJob = PushJob
     pushId :: Protocol.PushRequestId,
     -- | The original push request.
     pushRequest :: Protocol.PushRequest,
-    -- | The current status of the push job.
-    pushStatus :: JobStatus,
     -- | Paths that need to be pushed.
     pushQueue :: Set FilePath,
     -- | Track whether paths were pushed, skipped, or failed to push.
     pushResult :: PushResult,
-    -- | Timing stats for the push job.
-    pushStats :: JobStats
+    -- | Lifecycle phase with timestamps and active build-trace state.
+    pushPhase :: JobPhase
   }
   deriving stock (Eq, Show)
 
@@ -151,13 +187,6 @@ instance Semigroup PushResult where
 
 instance Monoid PushResult where
   mempty = PushResult mempty mempty mempty
-
-data JobStats = JobStats
-  { jsCreatedAt :: UTCTime,
-    jsStartedAt :: Maybe UTCTime,
-    jsCompletedAt :: Maybe UTCTime
-  }
-  deriving stock (Eq, Show)
 
 data TimeoutOptions = TimeoutOptions
   { -- | The maximum time to wait in seconds.

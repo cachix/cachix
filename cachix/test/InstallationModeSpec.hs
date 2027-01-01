@@ -1,5 +1,6 @@
 module InstallationModeSpec where
 
+import Cachix.Client.CNix qualified as CNix
 import Cachix.Client.Config (Config)
 import Cachix.Client.InstallationMode
 import Cachix.Client.NixConf qualified as NixConf
@@ -29,7 +30,8 @@ publicCache =
       permission = Admin,
       publicSigningKeys = ["name.cachix.org-1:pub"],
       githubUsername = "foobar",
-      preferredCompressionMethod = ZSTD
+      preferredCompressionMethod = ZSTD,
+      capabilities = mempty
     }
 
 -- | Config is only consulted for private caches (netrc credentials), which
@@ -134,6 +136,30 @@ spec = do
           `shouldReturn` "extra-substituters = https://name.cachix.org\nextra-trusted-public-keys = name.cachix.org-1:pub\n"
         removeBinaryCache "https://cachix.org" "name" (Install (NixConf.Custom temp))
         readFile (temp </> "nix.conf") `shouldReturn` ""
+
+  describe "build trace feature policy" $ do
+    let featureStatus ca dynamic =
+          CNix.BuildTraceFeatureStatus
+            { CNix.btfsCaDerivations = ca,
+              CNix.btfsDynamicDerivations = dynamic
+            }
+    it "leaves features unchanged when both flags are already enabled" $
+      CNix.decideBuildTraceFeature (featureStatus True True) Nothing
+        `shouldBe` CNix.LeaveBuildTraceFeaturesUnchanged
+    it "enables dynamic derivations only when ca derivations is already enabled" $ do
+      CNix.decideBuildTraceFeature (featureStatus True False) Nothing
+        `shouldBe` CNix.EnableDynamicDerivationsOnly
+      CNix.decideBuildTraceFeature (featureStatus True False) (Just CNix.BuildTraceLocalStore)
+        `shouldBe` CNix.EnableDynamicDerivationsOnly
+    it "enables both features for non-local stores when ca derivations is disabled" $
+      CNix.decideBuildTraceFeature (featureStatus False False) (Just CNix.BuildTraceNonLocalStore)
+        `shouldBe` CNix.EnableBothBuildTraceFeatures
+    it "leaves direct local stores unchanged when ca derivations is disabled" $
+      CNix.decideBuildTraceFeature (featureStatus False False) (Just CNix.BuildTraceLocalStore)
+        `shouldBe` CNix.LeaveBuildTraceFeaturesUnchanged
+    it "leaves features unchanged when store kind is unknown and ca derivations is disabled" $
+      CNix.decideBuildTraceFeature (featureStatus False False) Nothing
+        `shouldBe` CNix.LeaveBuildTraceFeaturesUnchanged
 
   describe "getInstallationMode" $ do
     it "NixOS with root prints configuration" $

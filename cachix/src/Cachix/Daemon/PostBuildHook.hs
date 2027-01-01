@@ -5,7 +5,9 @@
 module Cachix.Daemon.PostBuildHook
   ( -- * Post-build hook setup
     PostBuildHookEnv (..),
+    HookScriptMode (..),
     withSetup,
+    writeHookScript,
 
     -- * Set up env vars
     EnvVar,
@@ -14,6 +16,7 @@ module Cachix.Daemon.PostBuildHook
     -- * Internal
     buildNixConfEnv,
     buildNixUserConfFilesEnv,
+    postBuildHookScript,
     withRunnerFriendlyTempDirectory,
     unixSocketMaxPath,
   )
@@ -52,16 +55,21 @@ data PostBuildHookEnv = PostBuildHookEnv
     envVar :: !EnvVar
   }
 
+data HookScriptMode
+  = HookScriptOutputsOnly
+  | HookScriptForwardDrvPath
+  deriving stock (Eq, Show)
+
+-- | Prepare the hook config and environment.
+--
+-- The hook script itself is written by 'writeHookScript' once the cache
+-- capabilities are known, avoiding an initial placeholder script and rewrite.
 withSetup :: Maybe FilePath -> (PostBuildHookEnv -> IO a) -> IO a
 withSetup mdaemonSock f =
   withRunnerFriendlyTempDirectory "cachix-daemon" $ \tempDir -> do
     let postBuildHookScriptPath = tempDir </> "post-build-hook.sh"
         postBuildHookConfigPath = tempDir </> "nix.conf"
         daemonSock = fromMaybe (tempDir </> "daemon.sock") mdaemonSock
-
-    cachixBin <- getExecutablePath
-    writeFile postBuildHookScriptPath (postBuildHookScript cachixBin daemonSock)
-    setFileMode postBuildHookScriptPath 0o755
 
     mnixConfEnv <- buildNixConfEnv postBuildHookScriptPath
     nixUserConfFilesEnv <- buildNixUserConfFilesEnv postBuildHookConfigPath
@@ -72,6 +80,13 @@ withSetup mdaemonSock f =
         return nixUserConfFilesEnv
 
     f PostBuildHookEnv {..}
+
+-- | Write the post-build hook script for the chosen mode.
+writeHookScript :: PostBuildHookEnv -> HookScriptMode -> IO ()
+writeHookScript PostBuildHookEnv {postBuildHookScriptPath, daemonSock} mode = do
+  cachixBin <- getExecutablePath
+  writeFile postBuildHookScriptPath (postBuildHookScript mode cachixBin daemonSock)
+  setFileMode postBuildHookScriptPath 0o755
 
 -- | Build the NIX_CONF environment variable.
 --
@@ -134,18 +149,28 @@ postBuildHookConfig scriptPath =
 post-build-hook = ${toS scriptPath :: Text}
   |]
 
-postBuildHookScript :: FilePath -> FilePath -> Text
-postBuildHookScript cachixBin socketPath =
+postBuildHookScript :: HookScriptMode -> FilePath -> FilePath -> Text
+postBuildHookScript mode cachixBin socketPath =
   [iTrim|
 \#!/bin/sh
 
 \# set -eu
 set -f # disable globbing
 
-exec ${toS cachixBin :: Text} daemon push \\
+${argumentSetup :: Text}exec ${toS cachixBin :: Text} daemon push \\
   --socket ${toS socketPath :: Text} \\
-  $OUT_PATHS
+  ${argumentExpression :: Text}
   |]
+  where
+    (argumentSetup, argumentExpression) = case mode of
+      HookScriptOutputsOnly ->
+        ( "",
+          "$OUT_PATHS"
+        )
+      HookScriptForwardDrvPath ->
+        ( "set -- $OUT_PATHS\nif [ -n \"$DRV_PATH\" ]; then\n  set -- \"$@\" \"$DRV_PATH^*\"\nfi\n",
+          "\"$@\""
+        )
 
 -- | Maximum length for Unix socket paths (sizeof(sockaddr_un.sun_path)).
 -- Linux: 108, macOS/BSD: 104.

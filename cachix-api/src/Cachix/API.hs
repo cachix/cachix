@@ -41,6 +41,9 @@ data BinaryCacheAPI route = BinaryCacheAPI
           :> "nix-cache-info"
           :> Get '[XNixCacheInfo, JSON] NixCacheInfo.NixCacheInfo,
     -- Hydra: src/lib/Hydra/View/NARInfo.pm
+    -- Listed before 'narinfoHead' so servant-server handles HEAD requests via
+    -- GET's automatic GET/HEAD fallback, preserving ETag, Cache-Control, and
+    -- If-None-Match 304 responses. 'narinfoHead' remains for servant-client.
     narinfo ::
       route
         :- CachixAuth

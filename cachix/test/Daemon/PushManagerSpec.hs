@@ -1,5 +1,8 @@
 module Daemon.PushManagerSpec where
 
+import Cachix.API.V3Alpha.BuildTraces qualified as V3Alpha.BuildTraces
+import Cachix.Client.BuildTrace qualified as BuildTrace
+import Cachix.Client.Deprecation qualified as Deprecation
 import Cachix.Client.Env qualified as Env
 import Cachix.Client.OptionsParser (defaultPushOptions)
 import Cachix.Client.Push (PushSecret (PushToken))
@@ -13,6 +16,8 @@ import Cachix.Daemon.ShutdownLatch qualified as ShutdownLatch
 import Cachix.Daemon.TaskQueue qualified as TaskQueue
 import Cachix.Daemon.Types.PushEvent (PushEvent (..), PushEventMessage (..))
 import Cachix.Daemon.Types.PushManager
+import Cachix.Nix.BuildTrace (BuildTrace (..), BuildTraceKey (..), BuildTraceValue (..))
+import Cachix.Nix.StorePath (parseBasename, parseDerivationBasename, parseOutputName)
 import Cachix.Types.BinaryCache qualified as BinaryCache
 import Cachix.Types.Permission (Permission (Write))
 import Control.Concurrent.Async qualified as Async
@@ -20,6 +25,7 @@ import Control.Concurrent.MVar qualified as MVar
 import Control.Concurrent.STM.TVar
 import Control.Monad (fail)
 import Control.Retry (defaultRetryStatus)
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Time (getCurrentTime)
 import Hercules.CNix qualified as CNix
@@ -39,6 +45,8 @@ spec = do
       let request = requestFor ["foo", "bar"]
       pushJob <- PushJob.new request
       PushJob.status pushJob `shouldBe` Queued
+      PushJob.isQueued pushJob `shouldBe` True
+      PushJob.buildTraceState pushJob `shouldBe` Just TracesUnplanned
 
     it "can be resolved" $ do
       let request = requestFor ["foo", "bar"]
@@ -47,9 +55,10 @@ spec = do
       initPushJob <- PushJob.new request
       timestamp <- getCurrentTime
       let pushJob = PushJob.populateQueue closure timestamp initPushJob
-      PushJob.status pushJob `shouldBe` Running
-      PushJob.queue pushJob `shouldBe` pathSet
-      PushJob.result pushJob `shouldBe` mempty
+      PushJob.status <$> pushJob `shouldBe` Just Running
+      PushJob.isRunning <$> pushJob `shouldBe` Just True
+      PushJob.queue <$> pushJob `shouldBe` Just pathSet
+      PushJob.result <$> pushJob `shouldBe` Just mempty
 
     it "marks paths as pushed" $
       do
@@ -61,17 +70,39 @@ spec = do
         initPushJob <- PushJob.new request
 
         let pushJob =
-              initPushJob
-                & PushJob.populateQueue closure timestamp
-                & PushJob.markStorePathPushed "foo"
-        PushJob.status pushJob `shouldBe` Running
-        PushJob.queue pushJob `shouldBe` Set.fromList ["bar"]
-        PushJob.result pushJob
-          `shouldBe` PushJob.PushResult
-            { PushJob.prFailedPaths = mempty,
-              PushJob.prPushedPaths = Set.fromList ["foo"],
-              PushJob.prSkippedPaths = mempty
-            }
+              PushJob.populateQueue closure timestamp initPushJob
+                >>= PushJob.markStorePathPushed "foo"
+        PushJob.status <$> pushJob `shouldBe` Just Running
+        PushJob.queue <$> pushJob `shouldBe` Just (Set.fromList ["bar"])
+        PushJob.result <$> pushJob
+          `shouldBe` Just
+            PushJob.PushResult
+              { PushJob.prFailedPaths = mempty,
+                PushJob.prPushedPaths = Set.fromList ["foo"],
+                PushJob.prSkippedPaths = mempty
+              }
+
+    it "tracks explicit BuildTraceState transitions on a push job" $ do
+      let drv = fromMaybe (panic "bad drv") (parseDerivationBasename "00000000000000000000000000000001-ca.drv")
+          outName = fromMaybe (panic "bad out") (parseOutputName "out")
+          outBase = fromMaybe (panic "bad base") (parseBasename "11111111111111111111111111111111-ca")
+          tk = V3Alpha.BuildTraces.TraceKey drv outName
+          chain =
+            BuildTrace.emptyResolvedChain
+              { BuildTrace.rcTraces = Map.singleton tk (BuildTrace (BuildTraceKey drv outName) (BuildTraceValue outBase []))
+              }
+      initPushJob <- PushJob.new (requestFor ["foo"])
+      PushJob.buildTraceState initPushJob `shouldBe` Just TracesUnplanned
+      PushJob.hasPendingTraces initPushJob `shouldBe` False
+      preResolvedJob <- PushJob.newWithResolvedTraces (requestFor ["foo"]) chain
+      PushJob.buildTraceState preResolvedJob `shouldBe` Just (TracesPreResolved chain)
+      PushJob.hasPendingTraces preResolvedJob `shouldBe` False
+      let withChain = PushJob.setPlannedTraces chain initPushJob
+      (withChain >>= PushJob.buildTraceState) `shouldBe` Just (TracesPending chain)
+      PushJob.hasPendingTraces <$> withChain `shouldBe` Just True
+      let done = withChain >>= PushJob.markBuildTracesDone
+      (done >>= PushJob.buildTraceState) `shouldBe` Just TracesDone
+      PushJob.hasPendingTraces <$> done `shouldBe` Just False
 
     it "marks paths as failed" $
       do
@@ -82,17 +113,17 @@ spec = do
         timestamp <- getCurrentTime
         initPushJob <- PushJob.new request
         let pushJob =
-              initPushJob
-                & PushJob.populateQueue closure timestamp
-                & PushJob.markStorePathFailed "foo"
-        PushJob.status pushJob `shouldBe` Running
-        PushJob.queue pushJob `shouldBe` Set.fromList ["bar"]
-        PushJob.result pushJob
-          `shouldBe` PushJob.PushResult
-            { PushJob.prFailedPaths = Set.fromList ["foo"],
-              PushJob.prPushedPaths = mempty,
-              PushJob.prSkippedPaths = mempty
-            }
+              PushJob.populateQueue closure timestamp initPushJob
+                >>= PushJob.markStorePathFailed "foo"
+        PushJob.status <$> pushJob `shouldBe` Just Running
+        PushJob.queue <$> pushJob `shouldBe` Just (Set.fromList ["bar"])
+        PushJob.result <$> pushJob
+          `shouldBe` Just
+            PushJob.PushResult
+              { PushJob.prFailedPaths = Set.fromList ["foo"],
+                PushJob.prPushedPaths = mempty,
+                PushJob.prSkippedPaths = mempty
+              }
 
     it "unmark paths as failed after successful retry" $
       do
@@ -103,17 +134,58 @@ spec = do
         timestamp <- getCurrentTime
         initPushJob <- PushJob.new request
         let pushJob =
-              initPushJob
-                & PushJob.populateQueue closure timestamp
-                & PushJob.markStorePathFailed "foo"
-                & PushJob.markStorePathPushed "foo"
-        PushJob.status pushJob `shouldBe` Running
-        PushJob.result pushJob
-          `shouldBe` PushJob.PushResult
-            { PushJob.prFailedPaths = mempty,
-              PushJob.prPushedPaths = Set.fromList ["foo"],
-              PushJob.prSkippedPaths = mempty
-            }
+              PushJob.populateQueue closure timestamp initPushJob
+                >>= PushJob.markStorePathFailed "foo"
+                >>= PushJob.markStorePathPushed "foo"
+        PushJob.status <$> pushJob `shouldBe` Just Running
+        PushJob.result <$> pushJob
+          `shouldBe` Just
+            PushJob.PushResult
+              { PushJob.prFailedPaths = mempty,
+                PushJob.prPushedPaths = Set.fromList ["foo"],
+                PushJob.prSkippedPaths = mempty
+              }
+
+    it "records terminal transitions with their timestamps" $ do
+      timestamp <- getCurrentTime
+      initPushJob <- PushJob.new (requestFor ["foo"])
+      let closure = PushJob.ResolvedClosure (Set.singleton "foo") (Set.singleton "foo")
+          running = PushJob.populateQueue closure timestamp initPushJob
+          completed = running >>= PushJob.complete timestamp
+          failed = running >>= PushJob.fail timestamp
+          queuedFailed = PushJob.fail timestamp initPushJob
+      PushJob.complete timestamp initPushJob `shouldBe` Nothing
+      fmap PushJob.status completed `shouldBe` Just Completed
+      fmap PushJob.completedAt completed `shouldBe` Just (Just timestamp)
+      fmap PushJob.buildTraceState completed `shouldBe` Just Nothing
+      fmap PushJob.status failed `shouldBe` Just Failed
+      fmap PushJob.completedAt failed `shouldBe` Just (Just timestamp)
+      fmap PushJob.status queuedFailed `shouldBe` Just Failed
+      fmap PushJob.startedAt queuedFailed `shouldBe` Just Nothing
+      fmap PushJob.completedAt queuedFailed `shouldBe` Just (Just timestamp)
+
+    it "rejects transitions once a job is terminal" $ do
+      timestamp <- getCurrentTime
+      initPushJob <- PushJob.new (requestFor ["foo"])
+      let closure = PushJob.ResolvedClosure (Set.singleton "foo") (Set.singleton "foo")
+          completedJob = PushJob.populateQueue closure timestamp initPushJob >>= PushJob.complete timestamp
+          failedJob = PushJob.populateQueue closure timestamp initPushJob >>= PushJob.fail timestamp
+      completedJob `shouldSatisfy` maybe False PushJob.isCompleted
+      failedJob `shouldSatisfy` maybe False PushJob.isFailed
+      forM_ [completedJob, failedJob] $ \terminalJob -> do
+        (terminalJob >>= PushJob.populateQueue closure timestamp) `shouldBe` Nothing
+        (terminalJob >>= PushJob.markStorePathPushed "foo") `shouldBe` Nothing
+        (terminalJob >>= PushJob.markStorePathFailed "foo") `shouldBe` Nothing
+        (terminalJob >>= PushJob.setPlannedTraces BuildTrace.emptyResolvedChain) `shouldBe` Nothing
+        (terminalJob >>= PushJob.markBuildTracesDone) `shouldBe` Nothing
+        (terminalJob >>= PushJob.complete timestamp) `shouldBe` Nothing
+        (terminalJob >>= PushJob.fail timestamp) `shouldBe` Nothing
+        (terminalJob >>= PushJob.transitionIfDone timestamp) `shouldBe` Nothing
+
+    it "does not complete a queued job before its closure is resolved" $ do
+      timestamp <- getCurrentTime
+      initPushJob <- PushJob.new (requestFor ["foo"])
+      PushJob.transitionIfDone timestamp initPushJob `shouldBe` Just initPushJob
 
   describe "push manager" $ do
     it "queues push jobs " $ inPushManager $ do
@@ -271,6 +343,28 @@ spec = do
 
           eventsAfterResolve <- readTVarIO events
           eventsAfterResolve `shouldBe` eventsAfterFailure
+
+      it "keeps a shutdown-failed job immutable when its missing-path query runs" $ do
+        events <- newTVarIO []
+        withPushManagerOnEvent (recordEvents events) $ \pm -> do
+          pushId <- runPushManager pm $ do
+            let request = subscribedRequestFor ["foo"]
+            Just pushId <- addPushJobFromRequest request
+            void $ failPendingJobs "daemon stopped"
+            pure pushId
+
+          eventsAfterShutdown <- readTVarIO events
+          lastMay (map eventMessage (reverse eventsAfterShutdown)) `shouldBe` Just PushFinished
+
+          runPushManager pm $ do
+            handleTask $ QueryMissingPaths pushId
+            withPushJob pushId $ \pushJob ->
+              liftIO $ do
+                PushJob.status pushJob `shouldBe` Failed
+                PushJob.buildTraceState pushJob `shouldBe` Nothing
+
+          eventsAfterQuery <- readTVarIO events
+          eventsAfterQuery `shouldBe` eventsAfterShutdown
 
       it "serializes closure resolution with failure" $ do
         events <- newTVarIO []
@@ -440,7 +534,8 @@ withPushManagerOnEvent onPushEvent f = do
         pushOptions = defaultPushOptions
         batchOptions = defaultNarinfoQueryOptions
         pushParams = Daemon.Push.newPushParams store clientEnv binaryCache pushSecret pushOptions
-    newPushManagerEnv pushOptions batchOptions pushParams onPushEvent logger >>= f
+    tracker <- Deprecation.newNoticeTracker
+    newPushManagerEnv pushOptions batchOptions pushParams binaryCache "cachix.org" tracker onPushEvent logger >>= f
 
 recordEvents :: TVar [PushEvent] -> OnPushEvent
 recordEvents events _ event = atomically $ modifyTVar' events (event :)
@@ -511,7 +606,8 @@ newBinaryCache name =
       BinaryCache.publicSigningKeys = [],
       BinaryCache.githubUsername = "",
       BinaryCache.permission = Write,
-      BinaryCache.preferredCompressionMethod = BinaryCache.ZSTD
+      BinaryCache.preferredCompressionMethod = BinaryCache.ZSTD,
+      BinaryCache.capabilities = mempty
     }
 
 timeoutOptions :: TimeoutOptions

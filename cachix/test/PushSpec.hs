@@ -3,10 +3,14 @@
 
 module PushSpec where
 
+import Cachix.Client.BuildTrace.Client qualified as BuildTrace.Client
+import Cachix.Client.Command.Push qualified as Command.Push
 import Cachix.Client.Env qualified as Env
 import Cachix.Client.OptionsParser (defaultPushOptions)
 import Cachix.Client.Push
+import Cachix.Daemon.Client qualified as Daemon.Client
 import Cachix.Daemon.Push qualified as Daemon.Push
+import Cachix.Daemon.Types.PushEvent (PushEventMessage (..))
 import Cachix.Types.BinaryCache qualified as BinaryCache
 import Cachix.Types.NarInfoCreate qualified as Api
 import Cachix.Types.Permission (Permission (Write))
@@ -58,6 +62,38 @@ spec = beforeAll_ CNix.init $ describe "Push" $ do
         let pushParams = Daemon.Push.newPushParams store clientEnv testCache (PushToken (Token "test")) defaultPushOptions
         nic <- newNarInfoCreate pushParams storePath pathInfo (uploadDetails pathInfo)
         Api.cCa nic `shouldBe` Just helloCA
+
+  describe "trace failure policy" $ do
+    it "fails on trace errors only when requested" $ do
+      let reportWithErrors = BuildTrace.Client.mkPublishOutcomeReport ["publish failed"] [] []
+      Command.Push.traceFailureExitCode Command.Push.FailOnTraceErrors reportWithErrors
+        `shouldBe` Just (ExitFailure 3)
+      Command.Push.traceFailureExitCode Command.Push.IgnoreTraceErrors reportWithErrors
+        `shouldBe` Nothing
+
+    it "does not fail without trace errors" $
+      Command.Push.traceFailureExitCode Command.Push.FailOnTraceErrors BuildTrace.Client.emptyPublishOutcomeReport
+        `shouldBe` Nothing
+
+  describe "push outcome policy" $ do
+    it "keeps a failed outcome once a store path fails" $ do
+      let failed =
+            Daemon.Client.recordPushOutcome
+              Daemon.Client.PushSucceeded
+              (PushStorePathFailed "foo" "upload failed")
+      failed `shouldBe` Daemon.Client.PushFailed
+      Daemon.Client.recordPushOutcome failed PushFinished `shouldBe` Daemon.Client.PushFailed
+      Daemon.Client.recordPushOutcome failed (PushStorePathDone "foo") `shouldBe` Daemon.Client.PushFailed
+      Daemon.Client.pushOutcomeExitCode failed `shouldBe` ExitFailure 3
+
+    it "succeeds when no store path fails" $ do
+      let succeeded =
+            foldl'
+              Daemon.Client.recordPushOutcome
+              Daemon.Client.PushSucceeded
+              [PushStarted, PushStorePathDone "foo", PushFinished]
+      succeeded `shouldBe` Daemon.Client.PushSucceeded
+      Daemon.Client.pushOutcomeExitCode succeeded `shouldBe` ExitSuccess
   where
     uploadDetails pathInfo =
       UploadNarDetails
@@ -116,5 +152,6 @@ testCache =
       BinaryCache.publicSigningKeys = [],
       BinaryCache.githubUsername = "",
       BinaryCache.permission = Write,
-      BinaryCache.preferredCompressionMethod = BinaryCache.ZSTD
+      BinaryCache.preferredCompressionMethod = BinaryCache.ZSTD,
+      BinaryCache.capabilities = mempty
     }
